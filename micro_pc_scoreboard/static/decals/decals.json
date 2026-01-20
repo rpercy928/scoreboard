@@ -1,0 +1,5 @@
+{
+  "upperRight": {"maxH":"14vh", "maxW":"24vw"},
+  "lowerRight": {"maxH":"18vh", "maxW":"28vw"},
+  "center":     {"maxH":"26vh", "maxW":"50vw"}
+}

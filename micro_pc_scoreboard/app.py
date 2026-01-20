@@ -1,0 +1,1117 @@
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import HTMLResponse, StreamingResponse, FileResponse, Response
+from fastapi.staticfiles import StaticFiles
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
+from typing import Dict, Any, Optional, List
+from pathlib import Path
+import asyncio
+import json
+import time
+from fastapi import UploadFile, File, Form
+import os
+import re
+import socket
+import io
+from fastapi.responses import JSONResponse
+import segno
+
+
+# ---- Config (tweak as needed) ----
+# Maximum time a Kitchen Bell image may remain active on the server unless the
+# phone provides a smaller/larger maxLifecycleSeconds in metadata.
+KITCHEN_MAX_LIFECYCLE_SECONDS_DEFAULT = int(os.environ.get("KITCHEN_MAX_LIFECYCLE_SECONDS", "120"))
+
+
+
+
+app = FastAPI(title="Pickleball Eye Scoreboard Host")
+app.mount("/static", StaticFiles(directory="static"), name="static")
+
+class ScoreUpdate(BaseModel):
+    matchID: str
+    courtID: str
+    timestamp: str  # ISO-8601 string
+    topScore: int
+    bottomScore: int
+    server: Optional[str] = None
+
+score_state: Dict[str, Dict[str, Any]] = {}
+court_queues: Dict[str, "asyncio.Queue[str]"] = {}
+
+# --- Kitchen Bell state (per-court) ---
+# Each record contains: imageID, fileName, captureTimestamp, receivedUnix,
+# expiresUnix, staticURL.
+kitchen_state: Dict[str, List[Dict[str, Any]]] = {}
+
+# --- Replay MP4 state (per-court) ---
+# The most recently uploaded replay for a court.
+replay_state: Dict[str, Dict[str, Any]] = {}
+
+# --- Server connection / QR state ---
+SERVER_PORT = int(os.environ.get("PBEYE_PORT", "8080"))  # set to the port you run uvicorn on
+
+_server_ip: str = "0.0.0.0"
+_server_url: str = ""
+_server_last_change_unix: float = 0.0  # 0 means "never changed since boot"
+
+
+
+
+
+def _detect_local_ipv4() -> str:
+    """
+    Best-effort LAN IPv4 detection.
+    Does not require internet; the connect() is just to pick the preferred NIC.
+    """
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect(("8.8.8.8", 80))
+        ip = s.getsockname()[0]
+    except Exception:
+        ip = "127.0.0.1"
+    finally:
+        try:
+            s.close()
+        except Exception:
+            pass
+    return ip
+
+
+def _build_base_url(ip: str) -> str:
+    return f"http://{ip}:{SERVER_PORT}/pickleballeye/court1"
+
+
+
+def _make_qr_svg(url: str) -> str:
+    """
+    Returns raw SVG markup for the QR (no external deps).
+    """
+    qr = segno.make(url)
+    buf = io.BytesIO()
+    # compact=True keeps it small; scale controls rendered size in the SVG
+    qr.save(buf, kind="svg", scale=6, border=2, compact=True)
+    return buf.getvalue().decode("utf-8")
+
+
+def get_queue(court: str) -> "asyncio.Queue[str]":
+    if court not in court_queues:
+        court_queues[court] = asyncio.Queue()
+    return court_queues[court]
+
+def set_score(court: str, payload: Dict[str, Any]) -> None:
+    score_state[court] = payload
+    msg = json.dumps({"type": "score", "court": court, "payload": payload})
+    get_queue(court).put_nowait(msg)
+    
+# ---- Replay cleanup helpers ----
+def clear_replay_video(court: str, reason: str) -> None:
+    """
+    Stops the active replay for this court:
+      - deletes the MP4 file best-effort
+      - clears replay_state[court]
+      - emits replay_cleared via SSE
+    Idempotent.
+    """
+    info = replay_state.pop(court, None)
+
+    # Best-effort delete
+    try:
+        if info and info.get("filePath"):
+            Path(info["filePath"]).unlink(missing_ok=True)
+    except Exception:
+        pass
+
+    msg = json.dumps({"type": "replay_cleared", "court": court, "reason": reason})
+    get_queue(court).put_nowait(msg)
+
+    
+# --- UI state (names + venue/tournament) ---
+ui_state: Dict[str, Dict[str, Any]] = {}
+
+class UIUpdate(BaseModel):
+    topNames: Optional[List[str]] = None
+    bottomNames: Optional[List[str]] = None
+    venue: Optional[str] = None
+    tournament: Optional[str] = None
+
+def set_ui(court: str, payload: Dict[str, Any]) -> None:
+    ui_state[court] = payload
+    msg = json.dumps({"type": "ui", "court": court, "payload": payload})
+    get_queue(court).put_nowait(msg)
+
+@app.post("/api/{court}/ui")
+async def post_ui(court: str, update: UIUpdate):
+    set_ui(court, update.model_dump())
+    return {"ok": True}
+
+@app.get("/api/{court}/ui")
+async def get_ui(court: str):
+    return JSONResponse(ui_state.get(court) or {})
+    
+    
+# --- UI state (names + venue/tournament) and decal discovery ---
+STATIC_DIR = Path("static")
+DECALS_DIR = STATIC_DIR / "decals"
+
+UPLOADS_DIR = STATIC_DIR / "uploads"
+(UPLOADS_DIR).mkdir(parents=True, exist_ok=True)
+
+def safe_name(name: str) -> str:
+    # keep filenames simple and safe
+    name = (name or "").strip()
+    name = re.sub(r"[^A-Za-z0-9._-]+", "_", name)
+    return name[:200] if name else "upload.bin"
+
+
+# ---- Kitchen Bell helpers ----
+def _parse_iso8601_sort_key(s: Optional[str]) -> str:
+    """Best-effort sortable key for ISO-8601 timestamps.
+    If missing/invalid, returns empty string so it sorts first."""
+    if not s:
+        return ""
+    return str(s)
+
+
+def _kitchen_sort_key(img: Dict[str, Any]):
+    # Spec: oldest-first by captureTimestamp, tie-breaker: receivedTimestamp, then imageID.
+    return (
+        _parse_iso8601_sort_key(img.get("captureTimestamp")),
+        float(img.get("receivedUnix", 0.0)),
+        str(img.get("imageID", "")),
+    )
+
+
+def _prune_expired_kitchen_images(court: str, now: Optional[float] = None) -> int:
+    now = time.time() if now is None else now
+    items = kitchen_state.get(court) or []
+    if not items:
+        return 0
+
+    kept: List[Dict[str, Any]] = []
+    expired: List[Dict[str, Any]] = []
+    for img in items:
+        if now >= float(img.get("expiresUnix", 0.0)):
+            expired.append(img)
+        else:
+            kept.append(img)
+
+    if not expired:
+        return 0
+
+    # Delete expired files best-effort
+    for img in expired:
+        try:
+            fp = img.get("filePath")
+            if fp:
+                Path(fp).unlink(missing_ok=True)
+        except Exception:
+            pass
+        msg = json.dumps({"type": "kitchen_image_expired", "court": court, "imageID": img.get("imageID"), "reason": "lifecycle"})
+        get_queue(court).put_nowait(msg)
+
+    kitchen_state[court] = kept
+    return len(expired)
+
+
+def clear_kitchen_images(court: str, reason: str = "manual") -> None:
+    items = kitchen_state.get(court) or []
+    for img in items:
+        try:
+            fp = img.get("filePath")
+            if fp:
+                Path(fp).unlink(missing_ok=True)
+        except Exception:
+            pass
+
+    kitchen_state[court] = []
+    msg = json.dumps({"type": "kitchen_cleared", "court": court, "reason": reason})
+    get_queue(court).put_nowait(msg)
+
+
+# ---- Replay helpers ----
+def set_replay(court: str, payload: Dict[str, Any]) -> None:
+    replay_state[court] = payload
+    msg = json.dumps({"type": "replay_video_added", "court": court, "payload": payload})
+    get_queue(court).put_nowait(msg)
+
+
+
+# --- Decal sizing config (static/decals/decals.json) ---
+DECALS_CONFIG_PATH = DECALS_DIR / "decals.json"
+_decal_cfg_cache: Dict[str, Dict[str, str]] = {}
+_decal_cfg_mtime: Optional[float] = None
+
+def load_decal_config() -> Dict[str, Dict[str, str]]:
+    """
+    Reads static/decals/decals.json and returns a dict like:
+      {"upperRight":{"maxH":"14vh","maxW":"24vw"}, ...}
+    If file is missing or invalid, returns {}.
+    Reloads automatically if file changes.
+    """
+    global _decal_cfg_cache, _decal_cfg_mtime
+    try:
+        st = DECALS_CONFIG_PATH.stat()
+        mtime = st.st_mtime
+    except FileNotFoundError:
+        _decal_cfg_cache = {}
+        _decal_cfg_mtime = None
+        return {}
+
+    if _decal_cfg_mtime is not None and mtime == _decal_cfg_mtime:
+        return _decal_cfg_cache
+
+    try:
+        raw = json.loads(DECALS_CONFIG_PATH.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            raise ValueError("decals.json must be a JSON object")
+
+        out: Dict[str, Dict[str, str]] = {}
+        for key in ("upperRight", "lowerRight", "center"):
+            v = raw.get(key, {})
+            if isinstance(v, dict):
+                maxH = v.get("maxH")
+                maxW = v.get("maxW")
+                out[key] = {}
+                if isinstance(maxH, str) and maxH.strip():
+                    out[key]["maxH"] = maxH.strip()
+                if isinstance(maxW, str) and maxW.strip():
+                    out[key]["maxW"] = maxW.strip()
+
+        _decal_cfg_cache = out
+        _decal_cfg_mtime = mtime
+        return out
+    except Exception:
+        # If JSON is malformed, ignore it and use defaults
+        _decal_cfg_cache = {}
+        _decal_cfg_mtime = mtime
+        return {}
+
+
+ui_state: Dict[str, Dict[str, Any]] = {}
+
+class UIUpdate(BaseModel):
+    topNames: Optional[List[str]] = None
+    bottomNames: Optional[List[str]] = None
+    venue: Optional[str] = None
+    tournament: Optional[str] = None
+
+def set_ui(court: str, payload: Dict[str, Any]) -> None:
+    ui_state[court] = payload
+    msg = json.dumps({"type": "ui", "court": court, "payload": payload})
+    get_queue(court).put_nowait(msg)
+
+def find_decal(prefix: str) -> Optional[str]:
+    """
+    Finds the first decal file in static/decals that starts with the given prefix,
+    but in a tolerant way:
+      - case-insensitive
+      - ignores spaces, underscores, and hyphens
+      - supports png/jpg/jpeg/webp
+    Examples that all match prefix "upperRight":
+      upperRight_logo.png
+      UpperRight_logo.png
+      upper right logo.png
+      upper_right_logo.jpg
+      upper-right-logo.webp
+    Returns: "decals/<filename>" or None
+    """
+    if not DECALS_DIR.exists():
+        return None
+
+    def norm(s: str) -> str:
+        return "".join(ch for ch in s.lower() if ch.isalnum())
+
+    wanted = norm(prefix)
+    exts = (".png", ".jpg", ".jpeg", ".webp")
+
+    matches = []
+    for p in DECALS_DIR.iterdir():
+        if not p.is_file():
+            continue
+        # Skip macOS AppleDouble + hidden dotfiles
+        if p.name.startswith("._") or p.name.startswith("."):
+            continue
+        if p.suffix.lower() not in exts:
+            continue
+
+        # Compare normalized filename (without extension) against normalized prefix
+        name_no_ext = p.stem  # filename without extension
+        if norm(name_no_ext).startswith(wanted):
+            matches.append(p)
+
+    if not matches:
+        return None
+
+    matches.sort(key=lambda x: x.name.lower())
+    return f"decals/{matches[0].name}"
+
+@app.post("/api/{court}/side")
+async def post_side(court: str, payload: Dict[str, Any]):
+    # Broadcast the side event (so TV can respond immediately).
+    msg = json.dumps({"type": "side", "court": court, "payload": payload})
+    get_queue(court).put_nowait(msg)
+
+    # Treat sideout as score-impacting for display/cleanup (per your intent).
+    clear_kitchen_images(court, reason="score_update")
+    clear_replay_video(court, reason="score_update")
+
+    return {"ok": True}
+    
+    
+@app.get("/api/server-connection")
+async def api_server_connection():
+    """
+    Returns current server IP/URL and last-change time.
+    """
+    return JSONResponse({
+        "ip": _server_ip,
+        "url": _server_url,
+        "lastChangeUnix": _server_last_change_unix,
+        "port": SERVER_PORT,
+    })
+
+
+@app.get("/api/server-qr.svg")
+async def api_server_qr_svg():
+    """
+    SVG QR that encodes the current server URL.
+    """
+    svg = _make_qr_svg(_server_url or _build_base_url(_detect_local_ipv4()))
+    return Response(content=svg, media_type="image/svg+xml")
+    
+
+
+@app.post("/api/{court}/score")
+async def post_score(court: str, update: ScoreUpdate):
+    if update.courtID != court:
+        raise HTTPException(status_code=400, detail="courtID does not match URL court")
+
+    set_score(court, update.model_dump())
+
+    # Score update: clear kitchen immediately
+    clear_kitchen_images(court, reason="score_update")
+
+    # Score update: also end replay immediately (and delete MP4)
+    clear_replay_video(court, reason="score_update")
+
+    return {"ok": True}
+
+
+@app.get("/api/{court}/score")
+async def get_score(court: str):
+    payload = score_state.get(court) or {
+        "matchID": "none",
+        "courtID": court,
+        "timestamp": "",
+        "topScore": 0,
+        "bottomScore": 0,
+        "server": None,
+    }
+    return JSONResponse(payload)
+    
+@app.post("/api/{court}/side")
+async def post_side(court: str, payload: Dict[str, Any]):
+    # Emit a "side" event so the TV can react immediately
+    msg = json.dumps({"type": "side", "court": court, "payload": payload})
+    get_queue(court).put_nowait(msg)
+
+    # Treat side like a score-impacting event for media cleanup (per intent)
+    clear_kitchen_images(court, reason="score_update")
+    clear_replay_video(court, reason="score_update")
+
+    return {"ok": True}
+
+    
+@app.get("/api/{court}/events")
+async def sse_events(court: str):
+    q = get_queue(court)
+
+    async def event_stream():
+        hello = json.dumps({"type": "hello", "court": court, "ts": time.time()})
+        yield f"data: {hello}\n\n"
+        while True:
+            msg = await q.get()
+            yield f"data: {msg}\n\n"
+
+    return StreamingResponse(event_stream(), media_type="text/event-stream")
+
+@app.post("/api/{court}/kitchen-image")
+async def upload_kitchen_image(
+    court: str,
+    metadata: str = Form(...),
+    file: UploadFile = File(...)
+):
+    # Parse metadata JSON (the iPhone sends JSON bytes)
+    try:
+        meta = json.loads(metadata)
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Invalid metadata JSON: {e}")
+
+    filename = safe_name(meta.get("fileName") or file.filename or "kitchen.jpg")
+
+    out_dir = UPLOADS_DIR / court / "kitchen-image"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_path = out_dir / filename
+
+    data = await file.read()
+    out_path.write_bytes(data)
+
+    # Record lifecycle metadata (server-derived fields)
+    received_unix = time.time()
+    max_life = meta.get("maxLifecycleSeconds")
+    try:
+        max_life = int(max_life) if max_life is not None else KITCHEN_MAX_LIFECYCLE_SECONDS_DEFAULT
+    except Exception:
+        max_life = KITCHEN_MAX_LIFECYCLE_SECONDS_DEFAULT
+    expires_unix = received_unix + float(max_life)
+
+    static_url = f"/static/uploads/{court}/kitchen-image/{filename}"
+    rec = {
+        "imageID": meta.get("imageID") or Path(filename).stem,
+        "captureTimestamp": meta.get("captureTimestamp"),
+        "fileName": filename,
+        "filePath": str(out_path),
+        "receivedUnix": received_unix,
+        "expiresUnix": expires_unix,
+        "maxLifecycleSeconds": max_life,
+        "staticURL": static_url,
+    }
+
+    kitchen_state.setdefault(court, []).append(rec)
+    # Keep it sorted so the TV can just cycle in-order
+    kitchen_state[court].sort(key=_kitchen_sort_key)
+
+    msg = json.dumps({"type": "kitchen_image_added", "court": court, "payload": rec})
+    get_queue(court).put_nowait(msg)
+
+    return {
+        "ok": True,
+        "savedAs": str(out_path),
+        "staticURL": static_url,
+        "bytes": len(data),
+        "meta": meta,
+        "server": {
+            "receivedUnix": received_unix,
+            "expiresUnix": expires_unix,
+            "effectiveMaxLifecycleSeconds": max_life,
+        }
+    }
+
+
+@app.get("/api/{court}/kitchen-images")
+async def get_kitchen_images(court: str):
+    # Return only active (non-expired) images, oldest-first.
+    _prune_expired_kitchen_images(court)
+    items = (kitchen_state.get(court) or [])
+    items = sorted(items, key=_kitchen_sort_key)
+    return JSONResponse({"images": items})
+
+
+@app.delete("/api/{court}/replay-video")
+async def delete_replay_video(court: str):
+    clear_replay_video(court, reason="manual")
+    return {"ok": True}
+
+
+@app.post("/api/{court}/replay-video")
+async def upload_replay_video(
+    court: str,
+    metadata: str = Form(...),
+    file: UploadFile = File(...)
+):
+    # If a replay is currently active, stop it + delete its MP4 immediately.
+    # (Second file received rule)
+    if court in replay_state:
+        clear_replay_video(court, reason="replaced_by_new_upload")
+
+    try:
+        meta = json.loads(metadata)
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Invalid metadata JSON: {e}")
+
+    filename = safe_name(meta.get("fileName") or file.filename or "replay.mp4")
+
+    out_dir = UPLOADS_DIR / court / "replay-video"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_path = out_dir / filename
+
+    data = await file.read()
+    out_path.write_bytes(data)
+
+    static_url = f"/static/uploads/{court}/replay-video/{filename}"
+    payload = {
+        "clipId": meta.get("clipId") or Path(filename).stem,
+        "fileName": filename,
+        "filePath": str(out_path),
+        "receivedUnix": time.time(),
+        "staticURL": static_url,
+        "meta": meta,
+    }
+    set_replay(court, payload)
+
+    return {
+        "ok": True,
+        "savedAs": str(out_path),
+        "staticURL": static_url,
+        "bytes": len(data),
+        "meta": meta
+    }
+
+
+
+@app.get("/api/{court}/replay-video")
+async def get_replay_video(court: str):
+    return JSONResponse(replay_state.get(court) or {})
+
+
+def build_tv_html(court: str) -> str:
+    # Naming convention (tolerant matching handled by find_decal):
+    #   static/decals/lowerRight_*.(png|jpg|jpeg|webp)
+    #   static/decals/upperRight_*.(png|jpg|jpeg|webp)
+    lower_right = find_decal("lowerRight")
+    upper_right = find_decal("upperRight")
+    
+    center = find_decal("center")
+    cfg = load_decal_config()
+
+    # Defaults (used if decals.json missing or key not provided)
+    ur_max_h = cfg.get("upperRight", {}).get("maxH", "18vh")
+    ur_max_w = cfg.get("upperRight", {}).get("maxW", "28vw")
+    lr_max_h = cfg.get("lowerRight", {}).get("maxH", "18vh")
+    lr_max_w = cfg.get("lowerRight", {}).get("maxW", "28vw")
+    c_max_h  = cfg.get("center", {}).get("maxH",  "26vh")
+    c_max_w  = cfg.get("center", {}).get("maxW",  "50vw")
+
+
+    # cache-bust so TVs don't keep old images forever
+    cache_bust = str(int(time.time()))
+
+    lr_src = f"/static/{lower_right}?v={cache_bust}" if lower_right else ""
+    ur_src = f"/static/{upper_right}?v={cache_bust}" if upper_right else ""
+    c_src = f"/static/{center}?v={cache_bust}" if center else ""
+
+    return f"""
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+  <style>
+    body {{
+      margin: 0;
+      background: black;
+      color: white;
+      font-family: Arial;
+      overflow: hidden;
+    }}
+
+    /* Prevent browser "double-tap" / gesture zoom side effects on embedded TVs */
+    html, body {{ touch-action: manipulation; }}
+
+    /* Display layers */
+    .mode {{
+      position: fixed;
+      inset: 0;
+      display: none;
+      z-index: 10;
+    }}
+    #scoreMode {{ display: block; }}
+
+    #kitchenMode, #replayMode {{
+      z-index: 100;
+      background: black;
+    }}
+    #kitchenImg {{
+      width: 100vw;
+      height: 100vh;
+      object-fit: contain;
+    }}
+    #replayVideo {{
+      width: 100vw;
+      height: 100vh;
+      object-fit: contain;
+      transform: none !important;
+    }}
+
+    /* Court: upper-left, bigger */
+    .court {{
+      position: fixed;
+      left: 20px;
+      top: 20px;
+      font-size: clamp(48px, 5vw, 96px);
+      font-weight: 800;
+      letter-spacing: 1px;
+      text-transform: uppercase;
+    }}
+
+    /* Venue/Tournament label: top-center */
+    .matchLabel {{
+      position: fixed;
+      left: 50%;
+      top: 20px;
+      transform: translateX(-50%);
+      font-size: clamp(22px, 2.4vw, 54px);
+      font-weight: 700;
+      opacity: 0.92;
+      max-width: 70vw;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      text-align: center;
+    }}
+
+    /* Decals: auto-size (keep aspect ratio) */
+    .decal {{
+      position: fixed;
+      z-index: 50;
+      object-fit: contain;
+      height: auto;
+      width: auto;
+      opacity: 0.98;
+    }}
+
+    /* position + size caps come from decals.json (with defaults) */
+    .decal.upperRight {{ right: 20px; top: 20px; max-height: {ur_max_h}; max-width: {ur_max_w}; }}
+    .decal.lowerRight {{ right: 20px; bottom: 20px; max-height: {lr_max_h}; max-width: {lr_max_w}; }}
+
+    /* Center decal: top-center, below the match label */
+    .decal.center {{
+      margin-top: 0;
+      left: 50%;
+      top: 20px;
+      transform: translateX(-50%);
+      max-height: {c_max_h};
+      max-width: {c_max_w};
+    }}
+
+
+    /* Hide decal if missing */
+    img[data-empty="1"] {{ display: none; }}
+
+    /* Center block */
+    .center {{
+      text-align: center;
+      margin-top: 34vh;
+    }} 
+
+    /* Labels above scores */
+    .labels {{
+      display: flex;
+      justify-content: center;
+      gap: 140px;
+      font-size: 32px;
+      opacity: 0.85;
+      margin-bottom: 16px;
+      letter-spacing: 0.5px;
+    }}
+
+    /* Scores row */
+    .scores {{
+      font-size: 120px;
+      font-weight: 700;
+    }}
+    /* ---- Connection panel: bottom-left (QR + IP) ---- */
+    #connPanel {{
+      position: fixed;
+      left: 22px;
+      bottom: 18px;
+      z-index: 200;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      align-items: flex-start;
+    }}
+
+    #connMsg {{
+      display: none;
+      font-size: 14px;
+      line-height: 1.05;
+      font-weight: 700;
+      color: #ff3b30;
+      text-shadow: 0 0 6px rgba(0,0,0,0.6);
+      white-space: pre-line;
+    }}
+
+#connQRImg {{
+  width: 160px;
+  height: 160px;
+  background: white;
+  padding: 6px;
+  border-radius: 8px;
+  display: block;
+}}
+
+
+    #connIP {{
+      font-size: 16px;
+      opacity: 0.95;
+      text-shadow: 0 0 6px rgba(0,0,0,0.6);
+    }}
+
+
+  </style>
+</head>
+
+<body>
+  <div class="court">{court.upper()}</div>
+  <div class="matchLabel" id="matchLabel"></div>
+  <img class="decal center" id="centerDecal"
+       src="{c_src}" data-empty="{'0' if c_src else '1'}" alt="Center Decal"/>
+
+  <img class="decal upperRight" id="upperRightDecal"
+       src="{ur_src}" data-empty="{'0' if ur_src else '1'}" alt="Upper Right Decal"/>
+
+  <img class="decal lowerRight" id="lowerRightDecal"
+       src="{lr_src}" data-empty="{'0' if lr_src else '1'}" alt="Lower Right Decal"/>
+
+  <!-- Display modes: Replay > Kitchen > Score -->
+  <div id="replayMode" class="mode">
+    <video id="replayVideo" playsinline muted autoplay loop></video>
+  </div>
+
+  <div id="kitchenMode" class="mode">
+    <img id="kitchenImg" alt="Kitchen Bell"/>
+  </div>
+
+  <div id="scoreMode" class="mode">
+    <div class="center">
+      <div class="labels">
+        <div id="topLabel">TOP</div>
+        <div id="bottomLabel">BOTTOM</div>
+      </div>
+
+      <div class="scores">
+        <span id="topScore">0</span> – <span id="bottomScore">0</span>
+      </div>
+    </div>
+  </div>
+    <!-- Bottom-left connection info -->
+  <div id="connPanel">
+    <div id="connMsg">Below just changed.
+Update connection
+in PickleballEye app.</div>
+    <img id="connQRImg" alt="Connection QR"/>
+    <div id="connIP"></div>
+
+  </div>
+
+
+<script>
+  // ---- Connection panel (IP + QR) ----
+  const connMsgEl = document.getElementById("connMsg");
+  const connQRImgEl = document.getElementById("connQRImg");
+  const connIPEl = document.getElementById("connIP");
+
+  // If the IP changed within the last N seconds, show the warning.
+  const SHOW_CHANGE_WARNING_FOR_SEC = 10 * 60; // 10 minutes
+
+  async function refreshConnectionPanel() {{
+    try {{
+      const infoRes = await fetch(`/api/server-connection?v=${{Date.now()}}`);
+      const info = await infoRes.json();
+
+      // Show IP text at bottom-left
+      const url = info.url || "";
+      connIPEl.textContent = url;
+
+      // Fetch QR svg and inject into the QR box
+      connQRImgEl.src = `/api/server-qr.svg?v=${{Date.now()}}`;
+
+
+      // Show red message if IP changed recently
+      const lastChange = Number(info.lastChangeUnix || 0);
+      const nowSec = Date.now() / 1000.0;
+      const changedRecently = lastChange > 0 && (nowSec - lastChange) <= SHOW_CHANGE_WARNING_FOR_SEC;
+      connMsgEl.style.display = changedRecently ? "block" : "none";
+    }} catch (e) {{
+      // If anything fails, don't break the TV page
+    }}
+  }}
+
+  const court = "{court}";
+  const topEl = document.getElementById("topScore");
+  const bottomEl = document.getElementById("bottomScore");
+  const topLabelEl = document.getElementById("topLabel");
+  const bottomLabelEl = document.getElementById("bottomLabel");
+  const matchLabelEl = document.getElementById("matchLabel");
+
+  const scoreModeEl = document.getElementById("scoreMode");
+  const kitchenModeEl = document.getElementById("kitchenMode");
+  const kitchenImgEl = document.getElementById("kitchenImg");
+  const replayModeEl = document.getElementById("replayMode");
+  const replayVideoEl = document.getElementById("replayVideo");
+
+  // ---- Kitchen carousel state ----
+  let kitchenImages = [];
+  let kitchenIndex = 0;
+  let kitchenTimer = null;
+
+  // ---- Replay state ----
+  let replay = null; // staticURL, etc.
+
+  function joinNames(arr) {{
+    if (!arr || !Array.isArray(arr) || arr.length === 0) return null;
+    const cleaned = arr.map(x => (x ?? "").toString().trim()).filter(Boolean);
+    if (cleaned.length === 0) return null;
+    return cleaned.join(" / ");
+  }}
+
+  function renderScore(payload) {{
+    topEl.textContent = payload.topScore ?? 0;
+    bottomEl.textContent = payload.bottomScore ?? 0;
+  }}
+
+  function renderUI(payload) {{
+    const top = joinNames(payload.topNames);
+    const bottom = joinNames(payload.bottomNames);
+    topLabelEl.textContent = top ?? "TOP";
+    bottomLabelEl.textContent = bottom ?? "BOTTOM";
+
+    const venue = (payload.venue ?? "").toString().trim();
+    const tournament = (payload.tournament ?? "").toString().trim();
+    const combined = [venue, tournament].filter(Boolean).join(" • ");
+    matchLabelEl.textContent = combined;
+  }}
+
+  function showMode(which) {{
+    // Priority: replay > kitchen > score
+    replayModeEl.style.display = (which === "replay") ? "block" : "none";
+    kitchenModeEl.style.display = (which === "kitchen") ? "block" : "none";
+    scoreModeEl.style.display = (which === "score") ? "block" : "none";
+  }}
+
+  function stopKitchenTimer() {{
+    if (kitchenTimer) {{
+      clearTimeout(kitchenTimer);
+      kitchenTimer = null;
+    }}
+  }}
+
+  function secondsUntilExpires(img) {{
+    const now = Date.now() / 1000.0;
+    const exp = Number(img.expiresUnix ?? 0);
+    return Math.max(0, exp - now);
+  }}
+
+  function renderKitchenImage(url) {{
+    // cache-bust so TVs refresh the latest image file
+    kitchenImgEl.src = `${{url}}?v=${{Date.now()}}`;
+  }}
+
+  function scheduleNextKitchenTick(immediate=false) {{
+    stopKitchenTimer();
+    if (replay) return; // replay has priority
+    if (!kitchenImages || kitchenImages.length === 0) {{
+      showMode("score");
+      return;
+    }}
+
+    showMode("kitchen");
+
+    // clamp index
+    kitchenIndex = kitchenIndex % kitchenImages.length;
+    const img = kitchenImages[kitchenIndex];
+    renderKitchenImage(img.staticURL);
+
+    let delaySec = 2.0; // hard minimum per spec
+    if (kitchenImages.length === 1) {{
+      delaySec = Math.min(10.0, secondsUntilExpires(img));
+    }}
+    delaySec = Math.max(0.25, delaySec);
+
+    kitchenTimer = setTimeout(() => {{
+      // advance to next image
+      kitchenIndex += 1;
+      // prune locally (server will also prune)
+      const now = Date.now() / 1000.0;
+      kitchenImages = kitchenImages.filter(x => Number(x.expiresUnix ?? 0) > now);
+      scheduleNextKitchenTick();
+    }}, (immediate ? 0 : delaySec * 1000));
+  }}
+
+  async function syncKitchenFromServer() {{
+    try {{
+      const res = await fetch(`/api/${{court}}/kitchen-images`);
+      const body = await res.json();
+      kitchenImages = Array.isArray(body.images) ? body.images : [];
+      kitchenIndex = 0;
+    }} catch (e) {{
+      // ignore
+    }}
+  }}
+
+  function enterReplayMode(payload) {{
+    replay = payload;
+    stopKitchenTimer();
+    showMode("replay");
+    const src = `${{payload.staticURL}}?v=${{Date.now()}}`;
+    if (replayVideoEl.src !== src) replayVideoEl.src = src;
+    // "without zoom": ensure no transforms or cropping.
+    replayVideoEl.style.transform = "none";
+    replayVideoEl.play().catch(() => {{}});
+  }}
+
+  function exitReplayMode() {{
+    replay = null;
+    try {{
+      replayVideoEl.pause();
+      replayVideoEl.removeAttribute("src");
+      replayVideoEl.load();
+    }} catch (e) {{}}
+    // fall back to kitchen if any, else score
+    if (kitchenImages && kitchenImages.length > 0) {{
+      scheduleNextKitchenTick(true);
+    }} else {{
+      showMode("score");
+    }}
+  }}
+
+  async function loadInitial() {{
+    const scoreRes = await fetch(`/api/${{court}}/score`);
+    renderScore(await scoreRes.json());
+
+    const uiRes = await fetch(`/api/${{court}}/ui`);
+    renderUI(await uiRes.json());
+
+    await syncKitchenFromServer();
+
+    try {{
+      const replayRes = await fetch(`/api/${{court}}/replay-video`);
+      const r = await replayRes.json();
+      if (r && r.staticURL) {{
+        enterReplayMode(r);
+        return;
+      }}
+    }} catch (e) {{}}
+
+    // if no replay, try kitchen, else score
+    if (kitchenImages.length > 0) scheduleNextKitchenTick(true);
+    else showMode("score");
+  }}
+  loadInitial();
+
+  refreshConnectionPanel();
+  setInterval(refreshConnectionPanel, 60 * 1000);
+
+
+  const es = new EventSource(`/api/${{court}}/events`);
+  es.onmessage = (evt) => {{
+    try {{
+      const msg = JSON.parse(evt.data);
+
+if (msg.type === "score" || msg.type === "side") {{
+  // Update score if payload looks like a score (side may or may not carry scores)
+  if (msg.payload && (msg.payload.topScore !== undefined || msg.payload.bottomScore !== undefined)) {{
+    renderScore(msg.payload);
+  }}
+
+  // Treat side exactly like score update for the player:
+  // - stop replay immediately
+  // - clear kitchen immediately
+  if (replay) exitReplayMode();
+
+  kitchenImages = [];
+  kitchenIndex = 0;
+  stopKitchenTimer();
+  showMode("score");
+}}
+
+
+  // Treat sideout the same as score update for the player:
+  // - stop replay immediately on the TV
+  // - clear kitchen immediately client-side
+  if (replay) exitReplayMode();
+
+  kitchenImages = [];
+  kitchenIndex = 0;
+  stopKitchenTimer();
+  if (!replay) showMode("score");
+}}
+
+
+      if (msg.type === "ui") renderUI(msg.payload);
+
+      if (msg.type === "kitchen_image_added") {{
+        kitchenImages.push(msg.payload);
+        kitchenImages.sort((a,b) => {{
+          const aCap = String(a.captureTimestamp ?? "");
+          const bCap = String(b.captureTimestamp ?? "");
+          if (aCap < bCap) return -1;
+          if (aCap > bCap) return 1;
+          const aRec = Number(a.receivedUnix ?? 0);
+          const bRec = Number(b.receivedUnix ?? 0);
+          if (aRec < bRec) return -1;
+          if (aRec > bRec) return 1;
+          return String(a.imageID ?? "").localeCompare(String(b.imageID ?? ""));
+        }});
+        if (!replay) scheduleNextKitchenTick(true);
+      }}
+
+      if (msg.type === "kitchen_image_expired") {{
+        kitchenImages = kitchenImages.filter(x => String(x.imageID) !== String(msg.imageID));
+        if (!replay) scheduleNextKitchenTick(true);
+      }}
+
+      if (msg.type === "kitchen_cleared") {{
+        kitchenImages = [];
+        kitchenIndex = 0;
+        stopKitchenTimer();
+        if (!replay) showMode("score");
+      }}
+
+      if (msg.type === "replay_video_added") {{
+        if (msg.payload && msg.payload.staticURL) enterReplayMode(msg.payload);
+      }}
+      if (msg.type === "replay_cleared") {{
+        exitReplayMode();
+      }}
+    }} catch (e) {{}}
+  }};
+</script>
+</body>
+</html>
+"""
+
+
+
+
+@app.get("/pickleballeye/{court}", response_class=HTMLResponse)
+async def tv_page(court: str):
+    return HTMLResponse(build_tv_html(court))
+
+
+@app.on_event("startup")
+async def _startup_tasks():
+    # Initialize at boot
+    global _server_ip, _server_url, _server_last_change_unix
+    _server_ip = _detect_local_ipv4()
+    _server_url = _build_base_url(_server_ip)
+    _server_last_change_unix = 0.0
+
+    async def sweep_loop():
+        while True:
+            try:
+                now = time.time()
+                for court, _ in list(kitchen_state.items()):
+                    _prune_expired_kitchen_images(court, now=now)
+            except Exception:
+                pass
+            await asyncio.sleep(1.0)
+
+    async def ip_monitor_loop():
+        global _server_ip, _server_url, _server_last_change_unix
+        while True:
+            try:
+                new_ip = _detect_local_ipv4()
+                if new_ip and new_ip != _server_ip:
+                    _server_ip = new_ip
+                    _server_url = _build_base_url(_server_ip)
+                    _server_last_change_unix = time.time()
+            except Exception:
+                pass
+            await asyncio.sleep(60.0)
+
+    asyncio.create_task(sweep_loop())
+    asyncio.create_task(ip_monitor_loop())
+
