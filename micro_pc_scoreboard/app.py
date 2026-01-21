@@ -79,19 +79,44 @@ def _detect_local_ipv4() -> str:
 
 
 def _build_base_url(ip: str) -> str:
-    return f"http://{ip}:{SERVER_PORT}/pickleballeye/court1"
+    # iOS expects baseURL = http://IP:PORT and courtID = court1
+    # so the “connect URL” should be http://IP:PORT/court1
+    return f"http://{ip}:{SERVER_PORT}/court1"
+
+#This app.get /favicon is simply to silence the error.
+@app.get("/favicon.ico")
+async def favicon():
+    return Response(status_code=204)
+
+
+@app.get("/{court}", response_class=HTMLResponse)
+async def tv_page_alias(court: str):
+    # Only alias court-style paths, so we don't accidentally shadow other endpoints.
+    # (FastAPI will still match /api/... and /static/... first because they are more specific.)
+    if not re.fullmatch(r"court\d+", court, flags=re.IGNORECASE):
+        raise HTTPException(status_code=404, detail="Not Found")
+    return HTMLResponse(build_tv_html(court))
 
 
 
 def _make_qr_svg(url: str) -> str:
     """
-    Returns raw SVG markup for the QR (no external deps).
+    Returns raw SVG markup for the QR.
+    Compatible with older/newer segno versions (some don't support compact= for SVG).
     """
     qr = segno.make(url)
     buf = io.BytesIO()
-    # compact=True keeps it small; scale controls rendered size in the SVG
-    qr.save(buf, kind="svg", scale=6, border=2, compact=True)
+
+    try:
+        # Newer segno versions may accept compact for SVG
+        qr.save(buf, kind="svg", scale=6, border=2, compact=True)
+    except TypeError:
+        # Older segno: SVG writer doesn't accept compact
+        buf = io.BytesIO()
+        qr.save(buf, kind="svg", scale=6, border=2)
+
     return buf.getvalue().decode("utf-8")
+
 
 
 def get_queue(court: str) -> "asyncio.Queue[str]":
@@ -147,7 +172,11 @@ async def post_ui(court: str, update: UIUpdate):
 
 @app.get("/api/{court}/ui")
 async def get_ui(court: str):
-    return JSONResponse(ui_state.get(court) or {})
+    return JSONResponse(
+        ui_state.get(court) or {},
+        headers={"Cache-Control": "no-store, no-cache, must-revalidate, max-age=0"}
+    )
+
     
     
 # --- UI state (names + venue/tournament) and decal discovery ---
@@ -374,12 +403,22 @@ async def api_server_connection():
 
 @app.get("/api/server-qr.svg")
 async def api_server_qr_svg():
+    try:
+        svg = _make_qr_svg(_server_url or _build_base_url(_detect_local_ipv4()))
+        return Response(content=svg, media_type="image/svg+xml")
+    except Exception as e:
+        print(f"ERROR in /api/server-qr.svg: {e!r}")
+        raise
+
+@app.get("/api/p4d-qr.svg")
+async def api_p4d_qr_svg():
     """
-    SVG QR that encodes the current server URL.
+    P4D QR for troubleshooting: always encodes a known public URL.
     """
-    svg = _make_qr_svg(_server_url or _build_base_url(_detect_local_ipv4()))
-    return Response(content=svg, media_type="image/svg+xml")
+    svg = _make_qr_svg("https://pickleball4d.com")
+    return Response(content=svg, media_type="image/svg+xml")    
     
+
 
 
 @app.post("/api/{court}/score")
@@ -576,11 +615,11 @@ def build_tv_html(court: str) -> str:
     cfg = load_decal_config()
 
     # Defaults (used if decals.json missing or key not provided)
-    ur_max_h = cfg.get("upperRight", {}).get("maxH", "18vh")
-    ur_max_w = cfg.get("upperRight", {}).get("maxW", "28vw")
-    lr_max_h = cfg.get("lowerRight", {}).get("maxH", "18vh")
-    lr_max_w = cfg.get("lowerRight", {}).get("maxW", "28vw")
-    c_max_h  = cfg.get("center", {}).get("maxH",  "26vh")
+    ur_max_h = cfg.get("upperRight", {}).get("maxH", "50vh")
+    ur_max_w = cfg.get("upperRight", {}).get("maxW", "50vw")
+    lr_max_h = cfg.get("lowerRight", {}).get("maxH", "50vh")
+    lr_max_w = cfg.get("lowerRight", {}).get("maxW", "50vw")
+    c_max_h  = cfg.get("center", {}).get("maxH",  "50vh")
     c_max_w  = cfg.get("center", {}).get("maxW",  "50vw")
 
 
@@ -639,26 +678,10 @@ def build_tv_html(court: str) -> str:
       position: fixed;
       left: 20px;
       top: 20px;
-      font-size: clamp(48px, 5vw, 96px);
+      font-size: clamp(48px, 7vw, 96px);
       font-weight: 800;
       letter-spacing: 1px;
       text-transform: uppercase;
-    }}
-
-    /* Venue/Tournament label: top-center */
-    .matchLabel {{
-      position: fixed;
-      left: 50%;
-      top: 20px;
-      transform: translateX(-50%);
-      font-size: clamp(22px, 2.4vw, 54px);
-      font-weight: 700;
-      opacity: 0.92;
-      max-width: 70vw;
-      white-space: nowrap;
-      overflow: hidden;
-      text-overflow: ellipsis;
-      text-align: center;
     }}
 
     /* Decals: auto-size (keep aspect ratio) */
@@ -691,16 +714,21 @@ def build_tv_html(court: str) -> str:
 
     /* Center block */
     .center {{
+      position: fixed;
+      left: 50%;
+      top: 66.7vh;              /* 1/3 from bottom = 66.7% from top */
+      transform: translate(-50%, -50%);
       text-align: center;
-      margin-top: 34vh;
-    }} 
+      width: 100%;
+    }}
+
 
     /* Labels above scores */
     .labels {{
       display: flex;
       justify-content: center;
-      gap: 140px;
-      font-size: 32px;
+      gap: 60px;
+      font-size: 60px;
       opacity: 0.85;
       margin-bottom: 16px;
       letter-spacing: 0.5px;
@@ -708,20 +736,20 @@ def build_tv_html(court: str) -> str:
 
     /* Scores row */
     .scores {{
-      font-size: 120px;
+      font-size: 240px;
       font-weight: 700;
     }}
-    /* ---- Connection panel: bottom-left (QR + IP) ---- */
-    #connPanel {{
-      position: fixed;
-      left: 22px;
-      bottom: 18px;
-      z-index: 200;
-      display: flex;
-      flex-direction: column;
-      gap: 6px;
-      align-items: flex-start;
-    }}
+        /* ---- section panel: bottom-left (QR + warning) ---- */
+#connPanel {{
+  position: fixed;
+  bottom: 50px;
+  left: 20px;    
+  top: auto;
+  z-index: 9999;
+  outline: 4px solid red;
+  background: rgba(255,0,0,0.15);
+}}
+
 
     #connMsg {{
       display: none;
@@ -732,21 +760,52 @@ def build_tv_html(court: str) -> str:
       text-shadow: 0 0 6px rgba(0,0,0,0.6);
       white-space: pre-line;
     }}
+    
+    /* Connect QR (bottom-left) */
+    #connQRImg {{
+      width: 160px;
+      height: 160px;
+      background: white;
+      padding: 6px;
+      border-radius: 8px;
+      display: block;
+    }}
 
-#connQRImg {{
-  width: 160px;
-  height: 160px;
-  background: white;
-  padding: 6px;
-  border-radius: 8px;
-  display: block;
-}}
 
+/* ---- P4D QR (right-center) ---- */
+    #p4dQRImg {{
+      position: fixed;
+      right: 22px;
+      top: 50%;
+      transform: translateY(-50%);
+      z-index: 200;
+      width: 160px;
+      height: 160px;
+      background: white;
+      padding: 6px;
+      border-radius: 8px;
+      display: block;
+    }}
 
-    #connIP {{
-      font-size: 16px;
-      opacity: 0.95;
-      text-shadow: 0 0 6px rgba(0,0,0,0.6);
+    /* Bottom-center URL so it never overlaps the QR */
+    #connURL {{
+      position: fixed;
+      left: 10px;
+      bottom: 10px;
+      transform: none;
+      z-index: 200;
+      font-size: 18px;
+      font-weight: 700;
+      opacity: 0.98;
+      text-shadow: 0 0 8px rgba(0,0,0,0.75);
+      padding: 4px 10px;
+      border-radius: 10px;
+      background: rgba(0,0,0,0.35);
+      max-width: 92vw;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      pointer-events: none;
     }}
 
 
@@ -754,8 +813,10 @@ def build_tv_html(court: str) -> str:
 </head>
 
 <body>
+
+
   <div class="court">{court.upper()}</div>
-  <div class="matchLabel" id="matchLabel"></div>
+
   <img class="decal center" id="centerDecal"
        src="{c_src}" data-empty="{'0' if c_src else '1'}" alt="Center Decal"/>
 
@@ -786,55 +847,47 @@ def build_tv_html(court: str) -> str:
       </div>
     </div>
   </div>
-    <!-- Bottom-left connection info -->
+  <!-- Bottom-left connection info -->
   <div id="connPanel">
-    <div id="connMsg">Below just changed.
-Update connection
-in PickleballEye app.</div>
-    <img id="connQRImg" alt="Connection QR"/>
-    <div id="connIP"></div>
-
+    <!-- Give QR a real default src so it renders even if JS never runs -->
+    <img id="connQRImg" alt="Connection QR" src="/api/server-qr.svg?v={cache_bust}"/>
   </div>
+
+  <!-- Give URL a real default value so it renders even if JS never runs -->
+  <div id="connURL">{_server_url}</div>
+
+  <!-- P4D QR (right-center) -->
+  <img id="p4dQRImg" alt="Pickleball4D QR" src="/api/p4d-qr.svg?v={cache_bust}"/>
 
 
 <script>
-  // ---- Connection panel (IP + QR) ----
-  const connMsgEl = document.getElementById("connMsg");
-  const connQRImgEl = document.getElementById("connQRImg");
-  const connIPEl = document.getElementById("connIP");
+  // ---- Connection panel (URL + QR) ----
+//  const connQRImgEl = document.getElementById("connQRImg");
+//  const connURLEl = document.getElementById("connURL");
 
-  // If the IP changed within the last N seconds, show the warning.
-  const SHOW_CHANGE_WARNING_FOR_SEC = 10 * 60; // 10 minutes
+//  async function refreshConnectionPanel() {{
+//    try {{
+//      const infoRes = await fetch(`/api/server-connection?v=${{Date.now()}}`);
+//      const info = await infoRes.json();
 
-  async function refreshConnectionPanel() {{
-    try {{
-      const infoRes = await fetch(`/api/server-connection?v=${{Date.now()}}`);
-      const info = await infoRes.json();
+      // Bottom-center URL
+//      const url = info.url || "";
+//      if (connURLEl) connURLEl.textContent = url;
 
-      // Show IP text at bottom-left
-      const url = info.url || "";
-      connIPEl.textContent = url;
+      // QR (refresh to bust caches)
+//      if (connQRImgEl) connQRImgEl.src = `/api/server-qr.svg?v=${{Date.now()}}`;
+//    }} catch (e) {{
+//      console.error("refreshConnectionPanel failed:", e);
+//    }}
+//  }}
 
-      // Fetch QR svg and inject into the QR box
-      connQRImgEl.src = `/api/server-qr.svg?v=${{Date.now()}}`;
-
-
-      // Show red message if IP changed recently
-      const lastChange = Number(info.lastChangeUnix || 0);
-      const nowSec = Date.now() / 1000.0;
-      const changedRecently = lastChange > 0 && (nowSec - lastChange) <= SHOW_CHANGE_WARNING_FOR_SEC;
-      connMsgEl.style.display = changedRecently ? "block" : "none";
-    }} catch (e) {{
-      // If anything fails, don't break the TV page
-    }}
-  }}
 
   const court = "{court}";
   const topEl = document.getElementById("topScore");
   const bottomEl = document.getElementById("bottomScore");
   const topLabelEl = document.getElementById("topLabel");
   const bottomLabelEl = document.getElementById("bottomLabel");
-  const matchLabelEl = document.getElementById("matchLabel");
+
 
   const scoreModeEl = document.getElementById("scoreMode");
   const kitchenModeEl = document.getElementById("kitchenMode");
@@ -871,7 +924,6 @@ in PickleballEye app.</div>
     const venue = (payload.venue ?? "").toString().trim();
     const tournament = (payload.tournament ?? "").toString().trim();
     const combined = [venue, tournament].filter(Boolean).join(" • ");
-    matchLabelEl.textContent = combined;
   }}
 
   function showMode(which) {{
@@ -971,7 +1023,8 @@ in PickleballEye app.</div>
     const scoreRes = await fetch(`/api/${{court}}/score`);
     renderScore(await scoreRes.json());
 
-    const uiRes = await fetch(`/api/${{court}}/ui`);
+    const uiRes = await fetch(`/api/${{court}}/ui?v=${{Date.now()}}`);
+
     renderUI(await uiRes.json());
 
     await syncKitchenFromServer();
@@ -991,8 +1044,16 @@ in PickleballEye app.</div>
   }}
   loadInitial();
 
-  refreshConnectionPanel();
-  setInterval(refreshConnectionPanel, 60 * 1000);
+    setInterval(async () => {{
+      try {{
+        const uiRes = await fetch(`/api/${{court}}/ui?v=${{Date.now()}}`);
+        renderUI(await uiRes.json());
+      }} catch (e) {{}}
+    }}, 1000);
+
+
+//  refreshConnectionPanel();
+//  setInterval(refreshConnectionPanel, 60 * 1000);
 
 
   const es = new EventSource(`/api/${{court}}/events`);
@@ -1017,7 +1078,7 @@ if (msg.type === "score" || msg.type === "side") {{
   showMode("score");
 }}
 
-
+if (msg.type === "side") {{
   // Treat sideout the same as score update for the player:
   // - stop replay immediately on the TV
   // - clear kitchen immediately client-side
@@ -1076,9 +1137,11 @@ if (msg.type === "score" || msg.type === "side") {{
 
 
 
-@app.get("/pickleballeye/{court}", response_class=HTMLResponse)
-async def tv_page(court: str):
+@app.get("/court{court_num}", response_class=HTMLResponse)
+async def tv_page_courtnum(court_num: int):
+    court = f"court{court_num}"
     return HTMLResponse(build_tv_html(court))
+
 
 
 @app.on_event("startup")
@@ -1114,4 +1177,10 @@ async def _startup_tasks():
 
     asyncio.create_task(sweep_loop())
     asyncio.create_task(ip_monitor_loop())
+    print("==============================================")
+    print(f"THIS IS THE SERVER IP ADDRESS: {_server_ip}")
+    print(f"THIS IS THE SERVER PORT: {SERVER_PORT}")
+    print(f"THIS IS THE CONNECT URL USED FOR QR/TEXT: {_server_url}")
+    print("==============================================")
+
 

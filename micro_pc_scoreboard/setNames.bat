@@ -7,9 +7,10 @@ set COURT=court1
 
 
 REM ===== SEND TO SERVER (prints response) =====
-curl -X POST "http://192.168.8.10:8080/api/court1/ui" ^
+curl --fail-with-body -v -X POST "http://%SERVER_IP%:%SERVER_PORT%/api/%COURT%/ui" ^
   -H "Content-Type: application/json" ^
   --data-binary "@ui_payload.json"
+
 
 
 echo.
