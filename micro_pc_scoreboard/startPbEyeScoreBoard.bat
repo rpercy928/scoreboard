@@ -20,5 +20,9 @@ if exist "%CD%\ui_payload.json" (
 )
 
 echo.
-REM Open the court page in the default browser
-start "" "http://192.168.8.10:8080/court1"
+REM Open the court page in Microsoft Edge kiosk fullscreen mode (no address bar / tabs)
+start "" msedge.exe ^
+  --kiosk "http://192.168.8.10:8080/court1" ^
+  --edge-kiosk-type=fullscreen ^
+  --no-first-run ^
+  --disable-features=TranslateUI

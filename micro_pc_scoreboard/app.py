@@ -676,7 +676,7 @@ def build_tv_html(court: str) -> str:
     /* Court: upper-left, bigger */
     .court {{
       position: fixed;
-      left: 20px;
+      left: 40px;
       top: 20px;
       font-size: clamp(48px, 7vw, 96px);
       font-weight: 800;
@@ -695,8 +695,8 @@ def build_tv_html(court: str) -> str:
     }}
 
     /* position + size caps come from decals.json (with defaults) */
-    .decal.upperRight {{ right: 20px; top: 20px; max-height: {ur_max_h}; max-width: {ur_max_w}; }}
-    .decal.lowerRight {{ right: 20px; bottom: 20px; max-height: {lr_max_h}; max-width: {lr_max_w}; }}
+    .decal.upperRight {{ right: 40px; top: 20px; max-height: {ur_max_h}; max-width: {ur_max_w}; }}
+    .decal.lowerRight {{ right: 40px; bottom: 20px; max-height: {lr_max_h}; max-width: {lr_max_w}; }}
 
     /* Center decal: top-center, below the match label */
     .decal.center {{
@@ -743,7 +743,7 @@ def build_tv_html(court: str) -> str:
 #connPanel {{
   position: fixed;
   bottom: 50px;
-  left: 20px;    
+  left: 40px;    
   top: auto;
   z-index: 9999;
   outline: 4px solid red;
@@ -775,7 +775,7 @@ def build_tv_html(court: str) -> str:
 /* ---- P4D QR (right-center) ---- */
     #p4dQRImg {{
       position: fixed;
-      right: 22px;
+      right: 40px;
       top: 50%;
       transform: translateY(-50%);
       z-index: 200;
@@ -790,7 +790,7 @@ def build_tv_html(court: str) -> str:
     /* Bottom-center URL so it never overlaps the QR */
     #connURL {{
       position: fixed;
-      left: 10px;
+      left: 40px;
       bottom: 10px;
       transform: none;
       z-index: 200;

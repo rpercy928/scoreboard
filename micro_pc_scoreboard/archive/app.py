@@ -172,7 +172,11 @@ async def post_ui(court: str, update: UIUpdate):
 
 @app.get("/api/{court}/ui")
 async def get_ui(court: str):
-    return JSONResponse(ui_state.get(court) or {})
+    return JSONResponse(
+        ui_state.get(court) or {},
+        headers={"Cache-Control": "no-store, no-cache, must-revalidate, max-age=0"}
+    )
+
     
     
 # --- UI state (names + venue/tournament) and decal discovery ---
@@ -674,26 +678,10 @@ def build_tv_html(court: str) -> str:
       position: fixed;
       left: 20px;
       top: 20px;
-      font-size: clamp(48px, 5vw, 96px);
+      font-size: clamp(48px, 7vw, 96px);
       font-weight: 800;
       letter-spacing: 1px;
       text-transform: uppercase;
-    }}
-
-    /* Venue/Tournament label: top-center */
-    .matchLabel {{
-      position: fixed;
-      left: 50%;
-      top: 20px;
-      transform: translateX(-50%);
-      font-size: clamp(22px, 2.4vw, 54px);
-      font-weight: 700;
-      opacity: 0.92;
-      max-width: 70vw;
-      white-space: nowrap;
-      overflow: hidden;
-      text-overflow: ellipsis;
-      text-align: center;
     }}
 
     /* Decals: auto-size (keep aspect ratio) */
@@ -754,9 +742,9 @@ def build_tv_html(court: str) -> str:
         /* ---- section panel: bottom-left (QR + warning) ---- */
 #connPanel {{
   position: fixed;
-  left: 22px;
-  top: 22px;     /* move to top-left for visibility */
-  bottom: auto;
+  bottom: 50px;
+  left: 20px;    
+  top: auto;
   z-index: 9999;
   outline: 4px solid red;
   background: rgba(255,0,0,0.15);
@@ -800,11 +788,11 @@ def build_tv_html(court: str) -> str:
     }}
 
     /* Bottom-center URL so it never overlaps the QR */
-    #connURLCenter {{
+    #connURL {{
       position: fixed;
-      left: 50%;
-      bottom: 18px;
-      transform: translateX(-50%);
+      left: 10px;
+      bottom: 10px;
+      transform: none;
       z-index: 200;
       font-size: 18px;
       font-weight: 700;
@@ -825,12 +813,10 @@ def build_tv_html(court: str) -> str:
 </head>
 
 <body>
-    <div style="position:fixed; left:10px; top:10px; z-index:99999; font-size:14px; opacity:0.7;">
-      BUILD {cache_bust}
-    </div>
+
 
   <div class="court">{court.upper()}</div>
-  <div class="matchLabel" id="matchLabel"></div>
+
   <img class="decal center" id="centerDecal"
        src="{c_src}" data-empty="{'0' if c_src else '1'}" alt="Center Decal"/>
 
@@ -868,7 +854,7 @@ def build_tv_html(court: str) -> str:
   </div>
 
   <!-- Give URL a real default value so it renders even if JS never runs -->
-  <div id="connURLCenter">{_server_url}</div>
+  <div id="connURL">{_server_url}</div>
 
   <!-- P4D QR (right-center) -->
   <img id="p4dQRImg" alt="Pickleball4D QR" src="/api/p4d-qr.svg?v={cache_bust}"/>
@@ -877,7 +863,7 @@ def build_tv_html(court: str) -> str:
 <script>
   // ---- Connection panel (URL + QR) ----
 //  const connQRImgEl = document.getElementById("connQRImg");
-//  const connURLCenterEl = document.getElementById("connURLCenter");
+//  const connURLEl = document.getElementById("connURL");
 
 //  async function refreshConnectionPanel() {{
 //    try {{
@@ -886,14 +872,14 @@ def build_tv_html(court: str) -> str:
 
       // Bottom-center URL
 //      const url = info.url || "";
-//      if (connURLCenterEl) connURLCenterEl.textContent = url;
+//      if (connURLEl) connURLEl.textContent = url;
 
       // QR (refresh to bust caches)
 //      if (connQRImgEl) connQRImgEl.src = `/api/server-qr.svg?v=${{Date.now()}}`;
 //    }} catch (e) {{
 //      console.error("refreshConnectionPanel failed:", e);
 //    }}
-  }}
+//  }}
 
 
   const court = "{court}";
@@ -901,7 +887,7 @@ def build_tv_html(court: str) -> str:
   const bottomEl = document.getElementById("bottomScore");
   const topLabelEl = document.getElementById("topLabel");
   const bottomLabelEl = document.getElementById("bottomLabel");
-  const matchLabelEl = document.getElementById("matchLabel");
+
 
   const scoreModeEl = document.getElementById("scoreMode");
   const kitchenModeEl = document.getElementById("kitchenMode");
@@ -938,7 +924,6 @@ def build_tv_html(court: str) -> str:
     const venue = (payload.venue ?? "").toString().trim();
     const tournament = (payload.tournament ?? "").toString().trim();
     const combined = [venue, tournament].filter(Boolean).join(" • ");
-    matchLabelEl.textContent = combined;
   }}
 
   function showMode(which) {{
@@ -1038,7 +1023,8 @@ def build_tv_html(court: str) -> str:
     const scoreRes = await fetch(`/api/${{court}}/score`);
     renderScore(await scoreRes.json());
 
-    const uiRes = await fetch(`/api/${{court}}/ui`);
+    const uiRes = await fetch(`/api/${{court}}/ui?v=${{Date.now()}}`);
+
     renderUI(await uiRes.json());
 
     await syncKitchenFromServer();
@@ -1058,8 +1044,16 @@ def build_tv_html(court: str) -> str:
   }}
   loadInitial();
 
-  refreshConnectionPanel();
-  setInterval(refreshConnectionPanel, 60 * 1000);
+    setInterval(async () => {{
+      try {{
+        const uiRes = await fetch(`/api/${{court}}/ui?v=${{Date.now()}}`);
+        renderUI(await uiRes.json());
+      }} catch (e) {{}}
+    }}, 1000);
+
+
+//  refreshConnectionPanel();
+//  setInterval(refreshConnectionPanel, 60 * 1000);
 
 
   const es = new EventSource(`/api/${{court}}/events`);
@@ -1084,7 +1078,7 @@ if (msg.type === "score" || msg.type === "side") {{
   showMode("score");
 }}
 
-
+if (msg.type === "side") {{
   // Treat sideout the same as score update for the player:
   // - stop replay immediately on the TV
   // - clear kitchen immediately client-side
