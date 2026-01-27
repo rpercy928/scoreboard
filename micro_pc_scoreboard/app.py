@@ -15,6 +15,10 @@ import socket
 import io
 from fastapi.responses import JSONResponse
 import segno
+import mimetypes
+
+mimetypes.add_type("video/quicktime", ".mov")
+mimetypes.add_type("video/mp4", ".mp4")
 
 
 # ---- Config (tweak as needed) ----
@@ -52,11 +56,11 @@ replay_state: Dict[str, Dict[str, Any]] = {}
 SERVER_PORT = int(os.environ.get("PBEYE_PORT", "8080"))  # set to the port you run uvicorn on
 
 _server_ip: str = "0.0.0.0"
+# URL actually embedded in the QR when we have a usable IP
 _server_url: str = ""
+# Text shown under the QR (can be a URL or a friendly error)
+_server_display_text: str = ""
 _server_last_change_unix: float = 0.0  # 0 means "never changed since boot"
-
-
-
 
 
 def _detect_local_ipv4() -> str:
@@ -83,10 +87,33 @@ def _build_base_url(ip: str) -> str:
     # so the “connect URL” should be http://IP:PORT/court1
     return f"http://{ip}:{SERVER_PORT}/court1"
 
-#This app.get /favicon is simply to silence the error.
-@app.get("/favicon.ico")
-async def favicon():
-    return Response(status_code=204)
+
+def _is_apipa(ip: str) -> bool:
+    # Windows APIPA when DHCP fails
+    return bool(ip) and ip.startswith("169.254.")
+
+
+def _is_unusable_ip(ip: str) -> bool:
+    # Add more rules here if you ever want to hide other non-reachable cases
+    return (
+        (not ip)
+        or _is_apipa(ip)
+        or ip.startswith("127.")      # loopback
+        or ip == "0.0.0.0"
+    )
+
+
+def _compute_connection_strings(ip: str) -> tuple[str, str]:
+    """
+    Returns (qr_url, display_text).
+    - qr_url: what should be encoded in the QR (empty when unusable)
+    - display_text: what should be shown under the QR (URL or friendly message)
+    """
+    if _is_unusable_ip(ip):
+        return ("", "No IP address assigned by router")
+    url = _build_base_url(ip)
+    return (url, url)
+
 
 
 @app.get("/{court}", response_class=HTMLResponse)
@@ -264,6 +291,37 @@ def set_replay(court: str, payload: Dict[str, Any]) -> None:
     msg = json.dumps({"type": "replay_video_added", "court": court, "payload": payload})
     get_queue(court).put_nowait(msg)
 
+def update_replay_meta(court: str, clip_id: Optional[str], meta_patch: Dict[str, Any]) -> None:
+    """
+    Merge meta_patch into the currently active replay's payload["meta"] and broadcast
+    replay_meta_updated to TV clients over SSE.
+    """
+    current = replay_state.get(court)
+    if not current:
+        return
+
+    # Determine effective clip id
+    effective_clip = clip_id or current.get("clipId")
+    current_clip = current.get("clipId")
+
+    # If a clip id was provided and doesn't match the active clip, ignore to avoid cross-clip updates
+    if effective_clip and current_clip and effective_clip != current_clip:
+        return
+
+    # Merge patch into meta
+    meta = current.get("meta") or {}
+    meta.update(meta_patch)
+    current["meta"] = meta
+
+    msg = json.dumps({
+        "type": "replay_meta_updated",
+        "court": court,
+        "payload": {
+            "clipId": current_clip,
+            "meta": meta_patch
+        }
+    })
+    get_queue(court).put_nowait(msg)
 
 
 # --- Decal sizing config (static/decals/decals.json) ---
@@ -392,10 +450,13 @@ async def post_side(court: str, payload: Dict[str, Any]):
 async def api_server_connection():
     """
     Returns current server IP/URL and last-change time.
+    url == what is embedded in the QR (empty if unusable).
+    displayText == what should be shown under the QR (URL or friendly message).
     """
     return JSONResponse({
         "ip": _server_ip,
         "url": _server_url,
+        "displayText": _server_display_text,
         "lastChangeUnix": _server_last_change_unix,
         "port": SERVER_PORT,
     })
@@ -403,12 +464,24 @@ async def api_server_connection():
 
 @app.get("/api/server-qr.svg")
 async def api_server_qr_svg():
+    """
+    QR encodes the same URL we show under it (when usable).
+    If DHCP failed and we only have an APIPA address, encode a clear message instead.
+    """
     try:
-        svg = _make_qr_svg(_server_url or _build_base_url(_detect_local_ipv4()))
+        ip = _server_ip or _detect_local_ipv4()
+        qr_url, display = _compute_connection_strings(ip)
+
+        # If we don't have a usable URL, encode a readable message.
+        # (Scanning the QR will show this text on phones instead of a dead http://169.254...)
+        payload = qr_url if qr_url else "No IP address assigned by router"
+
+        svg = _make_qr_svg(payload)
         return Response(content=svg, media_type="image/svg+xml")
     except Exception as e:
         print(f"ERROR in /api/server-qr.svg: {e!r}")
         raise
+
 
 @app.get("/api/p4d-qr.svg")
 async def api_p4d_qr_svg():
@@ -559,7 +632,7 @@ async def upload_replay_video(
     metadata: str = Form(...),
     file: UploadFile = File(...)
 ):
-    # If a replay is currently active, stop it + delete its MP4 immediately.
+    # If a replay is currently active, stop it + delete its MOV or MP4 immediately.
     # (Second file received rule)
     if court in replay_state:
         clear_replay_video(court, reason="replaced_by_new_upload")
@@ -569,7 +642,35 @@ async def upload_replay_video(
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"Invalid metadata JSON: {e}")
 
-    filename = safe_name(meta.get("fileName") or file.filename or "replay.mp4")
+    filename = safe_name(meta.get("fileName") or file.filename or "")
+
+    # Decide extension from filename OR content-type
+    ext = Path(filename).suffix.lower()
+
+    if not ext:
+        ct = (file.content_type or "").lower()
+        if ct == "video/quicktime":
+            filename = (filename or "replay") + ".mov"
+        elif ct == "video/mp4":
+            filename = (filename or "replay") + ".mp4"
+        else:
+            # If nothing to infer from, default to mp4 (browser-friendlier)
+            filename = (filename or "replay") + ".mp4"
+        ext = Path(filename).suffix.lower()
+
+    if ext not in (".mov", ".mp4"):
+        raise HTTPException(
+            status_code=415,
+            detail=f"Unsupported replay video extension '{ext}'. Expected .mov or .mp4"
+        )
+
+    # Optional: content-type sanity check (helps catch remembering wrong filename)
+    ct = (file.content_type or "").lower()
+    if ext == ".mov" and ct not in ("", "video/quicktime", "application/octet-stream"):
+        raise HTTPException(status_code=415, detail=f"Unexpected Content-Type for .mov: {file.content_type}")
+    if ext == ".mp4" and ct not in ("", "video/mp4", "application/octet-stream"):
+        raise HTTPException(status_code=415, detail=f"Unexpected Content-Type for .mp4: {file.content_type}")
+
 
     out_dir = UPLOADS_DIR / court / "replay-video"
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -602,6 +703,83 @@ async def upload_replay_video(
 @app.get("/api/{court}/replay-video")
 async def get_replay_video(court: str):
     return JSONResponse(replay_state.get(court) or {})
+
+@app.post("/api/{court}/replay-controls")
+async def post_replay_controls(court: str, payload: Dict[str, Any]):
+    """
+    Metadata-only updates (speed/zoom) for the currently playing replay.
+    Sends replay_meta_updated over SSE so the TV applies changes immediately.
+
+    Expected (per spec):
+      {
+        "clipId": "...",
+        "meta": {
+          "playbackRate": 0.25,
+          "zoom": { "scale": 3.0, "txNorm": -0.10, "tyNorm": -0.05 }
+        }
+      }
+
+    We also accept convenience forms (to be tolerant):
+      - playbackSpeed -> playbackRate
+      - zoomScale -> zoom.scale
+      - txNorm/tyNorm at top-level -> zoom.txNorm/zoom.tyNorm
+    """
+    current = replay_state.get(court)
+    if not current:
+        raise HTTPException(status_code=409, detail="No active replay to apply controls to")
+
+    clip_id = payload.get("clipId")
+
+    meta_in = payload.get("meta") or {}
+
+    # ---- Speed: accept playbackRate or playbackSpeed ----
+    playback_rate = meta_in.get("playbackRate")
+    if playback_rate is None:
+        playback_rate = payload.get("playbackRate")
+    if playback_rate is None:
+        playback_rate = meta_in.get("playbackSpeed") or payload.get("playbackSpeed")
+
+    meta_patch: Dict[str, Any] = {}
+
+    if playback_rate is not None:
+        try:
+            meta_patch["playbackRate"] = float(playback_rate)
+        except Exception:
+            raise HTTPException(status_code=400, detail="Invalid playbackRate/playbackSpeed")
+
+    # ---- Zoom: accept zoom {scale,txNorm,tyNorm} or zoomScale + txNorm/tyNorm ----
+    zoom_in = meta_in.get("zoom") or payload.get("zoom") or {}
+
+    # Allow flat inputs too
+    zoom_scale = zoom_in.get("scale")
+    if zoom_scale is None:
+        zoom_scale = meta_in.get("zoomScale") or payload.get("zoomScale")
+
+    tx_norm = zoom_in.get("txNorm")
+    if tx_norm is None:
+        tx_norm = meta_in.get("txNorm") or payload.get("txNorm")
+
+    ty_norm = zoom_in.get("tyNorm")
+    if ty_norm is None:
+        ty_norm = meta_in.get("tyNorm") or payload.get("tyNorm")
+
+    # Only include zoom if at least scale exists (tx/ty optional default to 0 on TV)
+    if zoom_scale is not None:
+        try:
+            zoom_obj: Dict[str, Any] = {"scale": float(zoom_scale)}
+            if tx_norm is not None:
+                zoom_obj["txNorm"] = float(tx_norm)
+            if ty_norm is not None:
+                zoom_obj["tyNorm"] = float(ty_norm)
+            meta_patch["zoom"] = zoom_obj
+        except Exception:
+            raise HTTPException(status_code=400, detail="Invalid zoom fields (scale/txNorm/tyNorm)")
+
+    if not meta_patch:
+        return {"ok": True, "noop": True}
+
+    update_replay_meta(court, clip_id, meta_patch)
+    return {"ok": True, "appliedToClipId": replay_state.get(court, {}).get("clipId"), "metaPatch": meta_patch}
 
 
 def build_tv_html(court: str) -> str:
@@ -670,8 +848,10 @@ def build_tv_html(court: str) -> str:
       width: 100vw;
       height: 100vh;
       object-fit: contain;
-      transform: none !important;
+      /* Allow JS-driven zoom/pan transforms */
+      transform-origin: 0 0;
     }}
+
 
     /* Court: upper-left, bigger */
     .court {{
@@ -854,7 +1034,8 @@ def build_tv_html(court: str) -> str:
   </div>
 
   <!-- Give URL a real default value so it renders even if JS never runs -->
-  <div id="connURL">{_server_url}</div>
+  <div id="connURL">{_server_display_text}</div>
+
 
   <!-- P4D QR (right-center) -->
   <img id="p4dQRImg" alt="Pickleball4D QR" src="/api/p4d-qr.svg?v={cache_bust}"/>
@@ -902,6 +1083,40 @@ def build_tv_html(court: str) -> str:
 
   // ---- Replay state ----
   let replay = null; // staticURL, etc.
+  let currentReplayClipId = null;
+
+  function applyReplayMeta(meta) {{
+    if (!replayVideoEl || !meta) return;
+
+    // Speed
+    if (typeof meta.playbackRate === "number" && isFinite(meta.playbackRate)) {{
+      replayVideoEl.playbackRate = meta.playbackRate;
+    }}
+
+    // Zoom
+    const zoom = meta.zoom;
+    if (zoom && typeof zoom.scale === "number" && isFinite(zoom.scale)) {{
+      const scale = zoom.scale;
+
+      const txNorm = (typeof zoom.txNorm === "number" && isFinite(zoom.txNorm)) ? zoom.txNorm : 0;
+      const tyNorm = (typeof zoom.tyNorm === "number" && isFinite(zoom.tyNorm)) ? zoom.tyNorm : 0;
+
+      const w = replayVideoEl.clientWidth || 0;
+      const h = replayVideoEl.clientHeight || 0;
+
+      const txPx = txNorm * w;
+      const tyPx = tyNorm * h;
+
+      replayVideoEl.style.transformOrigin = "0 0";
+      replayVideoEl.style.transform = `translate(${{txPx}}px, ${{tyPx}}px) scale(${{scale}})`;
+    }} else {{
+      // No zoom specified → reset
+      replayVideoEl.style.transformOrigin = "0 0";
+      replayVideoEl.style.transform = "none";
+    }}
+  }}
+
+
 
   function joinNames(arr) {{
     if (!arr || !Array.isArray(arr) || arr.length === 0) return null;
@@ -993,24 +1208,36 @@ def build_tv_html(court: str) -> str:
     }}
   }}
 
-  function enterReplayMode(payload) {{
+    function enterReplayMode(payload) {{
     replay = payload;
+    currentReplayClipId = payload.clipId || null;
+
     stopKitchenTimer();
     showMode("replay");
+
     const src = `${{payload.staticURL}}?v=${{Date.now()}}`;
     if (replayVideoEl.src !== src) replayVideoEl.src = src;
-    // "without zoom": ensure no transforms or cropping.
-    replayVideoEl.style.transform = "none";
+
+    // Apply any meta included with the replay upload (or defaults)
+    applyReplayMeta(payload.meta || {{}});
+
     replayVideoEl.play().catch(() => {{}});
   }}
 
   function exitReplayMode() {{
     replay = null;
+    currentReplayClipId = null;
+
     try {{
       replayVideoEl.pause();
       replayVideoEl.removeAttribute("src");
       replayVideoEl.load();
     }} catch (e) {{}}
+
+    // reset transforms/rate
+    replayVideoEl.style.transform = "none";
+    replayVideoEl.playbackRate = 1.0;
+
     // fall back to kitchen if any, else score
     if (kitchenImages && kitchenImages.length > 0) {{
       scheduleNextKitchenTick(true);
@@ -1018,6 +1245,8 @@ def build_tv_html(court: str) -> str:
       showMode("score");
     }}
   }}
+
+
 
   async function loadInitial() {{
     const scoreRes = await fetch(`/api/${{court}}/score`);
@@ -1121,12 +1350,39 @@ if (msg.type === "side") {{
         if (!replay) showMode("score");
       }}
 
+
+       // NEW: apply metadata updates (zoom/speed) to current replay
+      // NOTE: replay_meta_updated payload.meta is a PATCH (often only speed or only zoom).
+      // We must merge it into replay.meta so missing fields (like zoom) don't reset.
+      if (msg.type === "replay_meta_updated") {{
+        const payload = msg.payload || {{}};
+        const clipId = payload.clipId || null;
+
+        // If we have an active clip, ignore updates for other clips
+        if (currentReplayClipId && clipId && clipId !== currentReplayClipId) return;
+
+        const patch = payload.meta || {{}};
+
+        // Merge PATCH into the current replay meta, then apply the full meta
+        if (!replay) replay = {{}};
+        if (!replay.meta) replay.meta = {{}};
+        replay.meta = {{ ...replay.meta, ...patch }};
+
+        applyReplayMeta(replay.meta);
+      }}
+
+
+      // REQUIRED: replay start
       if (msg.type === "replay_video_added") {{
         if (msg.payload && msg.payload.staticURL) enterReplayMode(msg.payload);
       }}
+
+      // REQUIRED: replay stop/clear (already happens on score/side too)
       if (msg.type === "replay_cleared") {{
         exitReplayMode();
       }}
+
+
     }} catch (e) {{}}
   }};
 </script>
@@ -1147,10 +1403,11 @@ async def tv_page_courtnum(court_num: int):
 @app.on_event("startup")
 async def _startup_tasks():
     # Initialize at boot
-    global _server_ip, _server_url, _server_last_change_unix
+    global _server_ip, _server_url, _server_display_text, _server_last_change_unix
     _server_ip = _detect_local_ipv4()
-    _server_url = _build_base_url(_server_ip)
+    _server_url, _server_display_text = _compute_connection_strings(_server_ip)
     _server_last_change_unix = 0.0
+
 
     async def sweep_loop():
         while True:
@@ -1163,13 +1420,13 @@ async def _startup_tasks():
             await asyncio.sleep(1.0)
 
     async def ip_monitor_loop():
-        global _server_ip, _server_url, _server_last_change_unix
+        global _server_ip, _server_url, _server_display_text, _server_last_change_unix
         while True:
             try:
                 new_ip = _detect_local_ipv4()
                 if new_ip and new_ip != _server_ip:
                     _server_ip = new_ip
-                    _server_url = _build_base_url(_server_ip)
+                    _server_url, _server_display_text = _compute_connection_strings(_server_ip)
                     _server_last_change_unix = time.time()
             except Exception:
                 pass
