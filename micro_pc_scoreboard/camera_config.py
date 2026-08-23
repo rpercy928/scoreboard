@@ -118,10 +118,18 @@ def _load_env() -> tuple[str, str]:
                 password = val
 
     if not user or not password:
+        if not ENV_PATH.exists():
+            raise CameraConfigError(
+                f"Camera credentials file '{ENV_PATH}' does not exist.\n"
+                f"  This file is deliberately not in source control, so a fresh\n"
+                f"  clone will not have it. Create it next to camerasConfig.json:\n"
+                f"      CAMERA_USER=your_camera_login\n"
+                f"      CAMERA_PASS=your_camera_password\n"
+                f"  See Install_Instructions.txt."
+            )
         raise CameraConfigError(
-            f"Camera username/password not found.\n"
-            f"  Fix: open '{ENV_PATH}' and set CAMERA_USER and CAMERA_PASS to your\n"
-            f"  camera's real login."
+            f"'{ENV_PATH}' exists but CAMERA_USER and/or CAMERA_PASS is missing or blank.\n"
+            f"  Fix: open it and set both to your camera's real login."
         )
 
     if "CHANGE_ME" in user or "CHANGE_ME" in password:

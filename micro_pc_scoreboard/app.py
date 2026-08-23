@@ -42,6 +42,29 @@ KITCHEN_MAX_LIFECYCLE_SECONDS_DEFAULT = int(os.environ.get("KITCHEN_MAX_LIFECYCL
 # the server cannot reach a phone in the parking lot to revoke anything.
 FACILITY_NAME = os.environ.get("PBEYE_FACILITY_NAME", "Pickleball Eye Facility")
 ENTITLEMENT_TTL_SECONDS = int(os.environ.get("PBEYE_ENTITLEMENT_TTL", "900"))
+# ---- API token presence check ----
+# Read here only to report on it. buffer_api and cameras_api do the real
+# enforcement. Without it the server starts clean and the cameras wire, then
+# every phone request 401s — a healthy-looking banner hiding a dead system.
+# Deliberately does not raise: a missing token must not take down the
+# scoreboard, same rule as a bad camera config.
+_api_token = os.environ.get("PBE_API_TOKEN", "").strip()
+_api_token_problem = None
+if not _api_token:
+    _api_token_problem = (
+        "PBE_API_TOKEN is not set. The '.env' file is deliberately not in\n"
+        "  source control, so a fresh clone will not have it. Create '.env'\n"
+        "  next to app.py containing:\n"
+        "      PBE_API_TOKEN=your_token_here\n"
+        "  The same value must be in the iOS app. Until this is fixed the TV\n"
+        "  pages work, but every phone request will be rejected with 401.\n"
+        "  See Install_Instructions.txt."
+    )
+elif "CHANGE_ME" in _api_token:
+    _api_token_problem = (
+        "PBE_API_TOKEN in '.env' still has the placeholder value.\n"
+        "  Fix: replace it with the real token, matching the iOS app."
+    )
 # ---- Bonjour / mDNS discovery ----
 # Lets an unprovisioned phone on the facility WiFi find this server without
 # anyone typing an address. Advertised on the same NIC _detect_local_ipv4()
