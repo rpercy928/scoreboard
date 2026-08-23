@@ -2075,6 +2075,11 @@ async def _startup_tasks():
         buffer_manager.start_all()
         print(f"[startup] replay buffers started: {[b.cam.short_name for b in buffer_manager.buffers]}")
     print("==============================================")
+    if _api_token_problem:
+        print("!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!")
+        print("PHONES WILL NOT BE ABLE TO CONNECT")
+        print(f"  {_api_token_problem}")
+        print("!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!")
     print(f"THIS IS THE SERVER IP ADDRESS: {_server_ip}")
     print(f"THIS IS THE SERVER PORT: {SERVER_PORT}")
     print(f"THIS IS THE CONNECT URL USED FOR QR/TEXT: {_server_url}")
