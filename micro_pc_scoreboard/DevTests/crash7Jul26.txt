@@ -1,0 +1,77 @@
+HC external tapped
+HC external tapped
+nw_endpoint_flow_failed_with_error [C1 192.168.8.10:8080 in_progress channel-flow (satisfied (Path is satisfied), viable, interface: en0[802.11], ipv4, ipv6, dns, uses wifi, LQM: good)] already failing, returning
+Connection 1: received failure notification
+Connection 1: failed to connect 1:51, reason -1
+Connection 1: encountered error(1:51)
+nw_connection_copy_protocol_metadata_internal_block_invoke [C1] Client called nw_connection_copy_protocol_metadata_internal on unconnected nw_connection
+nw_connection_copy_protocol_metadata_internal_block_invoke [C1] Client called nw_connection_copy_protocol_metadata_internal on unconnected nw_connection
+nw_connection_copy_protocol_metadata_internal_block_invoke [C1] Client called nw_connection_copy_protocol_metadata_internal on unconnected nw_connection
+nw_connection_copy_connected_local_endpoint_block_invoke [C1] Client called nw_connection_copy_connected_local_endpoint on unconnected nw_connection
+nw_connection_copy_connected_remote_endpoint_block_invoke [C1] Client called nw_connection_copy_connected_remote_endpoint on unconnected nw_connection
+Task <D42F3DE4-9805-4596-8CB0-2AABBED5E124>.<1> HTTP load failed, 0/0 bytes (error code: -1004 [1:51])
+Task <D42F3DE4-9805-4596-8CB0-2AABBED5E124>.<1> finished with error [-1004] Error Domain=NSURLErrorDomain Code=-1004 "Could not connect to the server." UserInfo={_kCFStreamErrorCodeKey=51, NSUnderlyingError=0x117112be0 {Error Domain=kCFErrorDomainCFNetwork Code=-1004 "(null)" UserInfo={_NSURLErrorNWPathKey=satisfied (Path is satisfied), viable, interface: en0[802.11], ipv4, ipv6, dns, uses wifi, LQM: good, _kCFStreamErrorCodeKey=51, _kCFStreamErrorDomainKey=1}}, _NSURLErrorFailingURLSessionTaskErrorKey=LocalDataTask <D42F3DE4-9805-4596-8CB0-2AABBED5E124>.<1>, _NSURLErrorRelatedURLSessionTaskErrorKey=(
+    "LocalDataTask <D42F3DE4-9805-4596-8CB0-2AABBED5E124>.<1>"
+), NSLocalizedDescription=Could not connect to the server., NSErrorFailingURLStringKey=http://192.168.8.10:8080/replay?cam=C1NB&seconds=35, NSErrorFailingURLKey=http://192.168.8.10:8080/replay?cam=C1NB&seconds=35, _kCFStreamErrorDomainKey=1}
+❌ Highlight fetch failed: C1NB — Could not connect to the server.
+<<<< FigXPCUtilities >>>> signalled err=-17281 at <>:308
+<<<< FigCaptureSourceRemote >>>> Fig assert: "err == 0 " at bail (FigCaptureSourceRemote.m:569) - (err=-17281)
+🎉 Exported playable .mov to rapidreplay.staging.mov, skipped 0 frames.
+✅ Export complete: file:///private/var/mobile/Containers/Data/Application/61D12A47-C5C1-4C55-93F7-8B1100F12E13/tmp/rapidreplay.staging.mov
+Task <948C11E5-6513-415A-972C-A883C88C6001>.<2> finished with error [-1001] Error Domain=NSURLErrorDomain Code=-1001 "The request timed out." UserInfo={_kCFStreamErrorCodeKey=-2102, NSUnderlyingError=0x117110f00 {Error Domain=kCFErrorDomainCFNetwork Code=-1001 "(null)" UserInfo={_kCFStreamErrorCodeKey=-2102, _kCFStreamErrorDomainKey=4}}, _NSURLErrorFailingURLSessionTaskErrorKey=LocalDataTask <948C11E5-6513-415A-972C-A883C88C6001>.<2>, _NSURLErrorRelatedURLSessionTaskErrorKey=(
+    "LocalDataTask <948C11E5-6513-415A-972C-A883C88C6001>.<2>"
+), NSLocalizedDescription=The request timed out., NSErrorFailingURLStringKey=http://192.168.8.10:8080/replay?cam=C1NB&seconds=35, NSErrorFailingURLKey=http://192.168.8.10:8080/replay?cam=C1NB&seconds=35, _kCFStreamErrorDomainKey=4}
+❌ Highlight fetch failed: C1NB — The request timed out.
+nw_connection_copy_protocol_metadata_internal_block_invoke [C2] Client called nw_connection_copy_protocol_metadata_internal on unconnected nw_connection
+nw_connection_copy_protocol_metadata_internal_block_invoke [C2] Client called nw_connection_copy_protocol_metadata_internal on unconnected nw_connection
+nw_connection_copy_protocol_metadata_internal_block_invoke [C2] Client called nw_connection_copy_protocol_metadata_internal on unconnected nw_connection
+nw_connection_copy_connected_local_endpoint_block_invoke [C2] Client called nw_connection_copy_connected_local_endpoint on unconnected nw_connection
+nw_connection_copy_connected_remote_endpoint_block_invoke [C2] Client called nw_connection_copy_connected_remote_endpoint on unconnected nw_connection
+nw_endpoint_flow_failed_with_error [C4 192.168.8.10:8080 in_progress channel-flow (satisfied (Path is satisfied), viable, interface: en0[802.11], ipv4, ipv6, dns, uses wifi, LQM: good)] already failing, returning
+Connection 4: received failure notification
+Connection 4: failed to connect 1:51, reason -1
+Connection 4: encountered error(1:51)
+nw_connection_copy_protocol_metadata_internal_block_invoke [C4] Client called nw_connection_copy_protocol_metadata_internal on unconnected nw_connection
+nw_connection_copy_protocol_metadata_internal_block_invoke [C4] Client called nw_connection_copy_protocol_metadata_internal on unconnected nw_connection
+nw_connection_copy_protocol_metadata_internal_block_invoke [C4] Client called nw_connection_copy_protocol_metadata_internal on unconnected nw_connection
+nw_connection_copy_connected_local_endpoint_block_invoke [C4] Client called nw_connection_copy_connected_local_endpoint on unconnected nw_connection
+nw_connection_copy_connected_remote_endpoint_block_invoke [C4] Client called nw_connection_copy_connected_remote_endpoint on unconnected nw_connection
+Task <6468DE28-AB0F-43A0-B42D-4CDBF449C3C8>.<4> HTTP load failed, 0/0 bytes (error code: -1004 [1:51])
+Task <6468DE28-AB0F-43A0-B42D-4CDBF449C3C8>.<4> finished with error [-1004] Error Domain=NSURLErrorDomain Code=-1004 "Could not connect to the server." UserInfo={_kCFStreamErrorCodeKey=51, NSUnderlyingError=0x117f85c20 {Error Domain=kCFErrorDomainCFNetwork Code=-1004 "(null)" UserInfo={_NSURLErrorNWPathKey=satisfied (Path is satisfied), viable, interface: en0[802.11], ipv4, ipv6, dns, uses wifi, LQM: good, _kCFStreamErrorCodeKey=51, _kCFStreamErrorDomainKey=1}}, _NSURLErrorFailingURLSessionTaskErrorKey=LocalDataTask <6468DE28-AB0F-43A0-B42D-4CDBF449C3C8>.<4>, _NSURLErrorRelatedURLSessionTaskErrorKey=(
+    "LocalDataTask <6468DE28-AB0F-43A0-B42D-4CDBF449C3C8>.<4>"
+), NSLocalizedDescription=Could not connect to the server., NSErrorFailingURLStringKey=http://192.168.8.10:8080/replay?cam=C1NB&seconds=35, NSErrorFailingURLKey=http://192.168.8.10:8080/replay?cam=C1NB&seconds=35, _kCFStreamErrorDomainKey=1}
+❌ Highlight fetch failed: C1NB — Could not connect to the server.
+nw_endpoint_flow_failed_with_error [C3 192.168.8.10:8080 in_progress channel-flow (satisfied (Path is satisfied), viable, interface: en0[802.11], ipv4, ipv6, dns, uses wifi, LQM: good)] already failing, returning
+Connection 3: received failure notification
+Connection 3: failed to connect 1:51, reason -1
+Connection 3: encountered error(1:51)
+nw_connection_copy_protocol_metadata_internal_block_invoke [C3] Client called nw_connection_copy_protocol_metadata_internal on unconnected nw_connection
+nw_connection_copy_protocol_metadata_internal_block_invoke [C3] Client called nw_connection_copy_protocol_metadata_internal on unconnected nw_connection
+nw_connection_copy_protocol_metadata_internal_block_invoke [C3] Client called nw_connection_copy_protocol_metadata_internal on unconnected nw_connection
+nw_connection_copy_connected_local_endpoint_block_invoke [C3] Client called nw_connection_copy_connected_local_endpoint on unconnected nw_connection
+nw_connection_copy_connected_remote_endpoint_block_invoke [C3] Client called nw_connection_copy_connected_remote_endpoint on unconnected nw_connection
+Task <68CEC244-87C8-4D54-BD8D-D0D279C596D4>.<3> HTTP load failed, 0/0 bytes (error code: -1004 [1:51])
+Task <68CEC244-87C8-4D54-BD8D-D0D279C596D4>.<3> finished with error [-1004] Error Domain=NSURLErrorDomain Code=-1004 "Could not connect to the server." UserInfo={_kCFStreamErrorCodeKey=51, NSUnderlyingError=0x117f865b0 {Error Domain=kCFErrorDomainCFNetwork Code=-1004 "(null)" UserInfo={_NSURLErrorNWPathKey=satisfied (Path is satisfied), viable, interface: en0[802.11], ipv4, ipv6, dns, uses wifi, LQM: good, _kCFStreamErrorCodeKey=51, _kCFStreamErrorDomainKey=1}}, _NSURLErrorFailingURLSessionTaskErrorKey=LocalDataTask <68CEC244-87C8-4D54-BD8D-D0D279C596D4>.<3>, _NSURLErrorRelatedURLSessionTaskErrorKey=(
+    "LocalDataTask <68CEC244-87C8-4D54-BD8D-D0D279C596D4>.<3>"
+), NSLocalizedDescription=Could not connect to the server., NSErrorFailingURLStringKey=http://192.168.8.10:8080/replay?cam=C1NB&seconds=35, NSErrorFailingURLKey=http://192.168.8.10:8080/replay?cam=C1NB&seconds=35, _kCFStreamErrorDomainKey=1}
+❌ Highlight fetch failed: C1NB — Could not connect to the server.
+Using UltraWide Camera
+<<<< FigXPCUtilities >>>> signalled err=-17281 at <>:308
+<<<< FigCaptureSourceRemote >>>> Fig assert: "err == 0 " at bail (FigCaptureSourceRemote.m:569) - (err=-17281)
+<<<< FigXPCUtilities >>>> signalled err=-17281 at <>:308
+<<<< FigCaptureSourceRemote >>>> Fig assert: "err == 0 " at bail (FigCaptureSourceRemote.m:569) - (err=-17281)
+<<<< FigXPCUtilities >>>> signalled err=-17281 at <>:308
+<<<< FigCaptureSourceRemote >>>> Fig assert: "err == 0 " at bail (FigCaptureSourceRemote.m:569) - (err=-17281)
+<<<< FigXPCUtilities >>>> signalled err=-17281 at <>:308
+<<<< FigCaptureSourceRemote >>>> Fig assert: "err == 0 " at bail (FigCaptureSourceRemote.m:569) - (err=-17281)
+<<<< FigXPCUtilities >>>> signalled err=-17281 at <>:308
+<<<< FigCaptureSourceRemote >>>> Fig assert: "err == 0 " at bail (FigCaptureSourceRemote.m:569) - (err=-17281)
+🔴 ReplayEngine.pause() called. isReplaying=false, isPlaying=false
+    0   Pickleball Eye.debug.dylib          0x00000001024b4a58 $s14Pickleball_Eye12ReplayEngineC5pauseyyF + 568
+    1   Pickleball Eye.debug.dylib          0x00000001024bc948 $s14Pickleball_Eye12ReplayEngineCAA20PlaybackControllableA2aDP5pauseyyFTW + 12
+    2   Pickleball Eye.debug.dylib          0x00000001024793ac $s14Pickleball_Eye22PlaybackControllerViewV5pause33_3C4778DDCA7DB038697A829BF77CF512LLyyF + 88
+    3   Pickleball Eye.debug.dylib          0x000000010246feec $s14Pickleball_Eye22PlaybackControllerViewV17handleShouldPause33_3C4778DDCA7DB038697A829BF77CF512LLyySbF + 256
+    4   Pickleball Eye.debug.dylib          0x000000010246fddc $s14Pickleball_Eye22PlaybackControllerViewV04rootE033_3C4778DDCA7DB038697A829BF77CF512LL8geometryQr7SwiftUI13GeometryProxyV_tFySbcACyxGcfu1_ySbcfu2_ + 92
+    5   Pickleball Eye.debug.dylib          0x0000000102470054 $sSbIegy_SbIegn_TR + 28
+    6   SwiftUICore                         0x00000001a7d78770 $s7SwiftUI20_ValueActionModifierV04sendD03oldyACyxGSg_tF + 516
+    7   SwiftUICore                         0x00000001a7498d90 B688BC17-DE45-3626-8762-3D2195E44515 + 2198928

@@ -1,4 +1,7 @@
-from fastapi import FastAPI, HTTPException
+from dotenv import load_dotenv
+load_dotenv()
+
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, StreamingResponse, FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
@@ -12,10 +15,16 @@ from fastapi import UploadFile, File, Form
 import os
 import re
 import socket
+import uuid
+import zipfile
 import io
 from fastapi.responses import JSONResponse
 import segno
+from zeroconf import ServiceInfo, InterfaceChoice
+from zeroconf.asyncio import AsyncZeroconf
+
 import mimetypes
+
 
 mimetypes.add_type("video/quicktime", ".mov")
 mimetypes.add_type("video/mp4", ".mp4")
@@ -26,11 +35,110 @@ mimetypes.add_type("video/mp4", ".mp4")
 # phone provides a smaller/larger maxLifecycleSeconds in metadata.
 KITCHEN_MAX_LIFECYCLE_SECONDS_DEFAULT = int(os.environ.get("KITCHEN_MAX_LIFECYCLE_SECONDS", "120"))
 
+# ---- Facility entitlement ----
+# Reachability IS the proof of entitlement: a device that can call
+# /api/entitlement is on the facility network. No login, no account.
+# The grant is short-lived so it lapses on its own once the device leaves —
+# the server cannot reach a phone in the parking lot to revoke anything.
+FACILITY_NAME = os.environ.get("PBEYE_FACILITY_NAME", "Pickleball Eye Facility")
+ENTITLEMENT_TTL_SECONDS = int(os.environ.get("PBEYE_ENTITLEMENT_TTL", "900"))
+# ---- Bonjour / mDNS discovery ----
+# Lets an unprovisioned phone on the facility WiFi find this server without
+# anyone typing an address. Advertised on the same NIC _detect_local_ipv4()
+# picks, so discovery and the QR always agree on which interface is "the"
+# server address.
+BONJOUR_SERVICE_TYPE = "_pbeye._tcp.local."
+BONJOUR_INSTANCE_NAME = os.environ.get("PBEYE_BONJOUR_NAME", "PickleballEye")
+BONJOUR_ENABLED = os.environ.get("PBEYE_BONJOUR", "1") != "0"
 
 
+# Highlight Clip (Facility mode) deletion ceiling. 180 min = hard delete deadline,
+# not a reminder. Facility policy lives here on the PC, mirroring the kitchen value.
+HIGHLIGHT_MAX_LIFECYCLE_SECONDS_DEFAULT = int(os.environ.get("HIGHLIGHT_MAX_LIFECYCLE_SECONDS", "10800"))
 
 app = FastAPI(title="Pickleball Eye Scoreboard Host")
 app.mount("/static", StaticFiles(directory="static"), name="static")
+
+# --- Blue Iris /replay retired in step 5 -----------------------------------
+# Superseded by the PyAV buffer endpoint below, which now owns GET /replay.
+# bi_replay.py stays on disk as the deferred reliability option, no longer wired.
+# from bi_replay import router as bi_replay_router
+# app.include_router(bi_replay_router)
+
+# --- PyAV replay buffer: last N seconds of each camera, served at /replay ----
+# --- Camera names (court-scoped), served at /cameras -------------------------
+from camera_config import load_cameras
+from pyav_buffer import CameraBufferManager, configure_transition_log
+from buffer_api import make_buffer_router
+from cameras_api import make_cameras_router
+
+_cam_cfg = None          # the loaded CameraSet, or None if the config is bad
+_cam_cfg_error = None    # why it is bad, for the /cameras 503 message
+buffer_manager = None
+
+try:
+    _cam_cfg = load_cameras()
+    os.makedirs("logs", exist_ok=True)
+    configure_transition_log("logs/pbeye_state.log")   # .bat sets cwd -> pinned path on PC
+    buffer_manager = CameraBufferManager(_cam_cfg)
+    app.include_router(make_buffer_router(buffer_manager.get))  # PBE_API_TOKEN from .env
+    print(f"[startup] replay buffer wired: {[b.cam.short_name for b in buffer_manager.buffers]}")
+except Exception as e:
+    # Never let a camera-config problem take down the scoreboard.
+    _cam_cfg_error = str(e)
+    print(f"[startup] replay buffer NOT wired: {e}")
+    buffer_manager = None
+
+
+def _camera_list():
+    """Cameras for /cameras. Raises when the config never loaded; the router
+    turns that into a 503 that names the problem."""
+    if _cam_cfg is None:
+        raise RuntimeError(_cam_cfg_error or "camera configuration not loaded")
+    return _cam_cfg.cameras
+
+
+def _highlight_cameras_for(court: str) -> "list":
+    """Which cameras produce a clip on a Highlight Clip press for this court,
+    each with its resolved HC length and derived buffer. This is the SELECTION
+    the Facility capture path uses: one press -> one clip per camera returned
+    here. Returns [] if config never loaded (so HC degrades gracefully)."""
+    if _cam_cfg is None:
+        return []
+    return _cam_cfg.highlight_cameras(court)
+
+
+@app.get("/api/{court}/highlight-cameras")
+async def get_highlight_cameras(court: str):
+    """Debug/inspection: the HC-flagged cameras for this court and their timing.
+    Lets you verify the JSON selection without running a capture."""
+    cams = _highlight_cameras_for(court)
+    return {
+        "court": court,
+        "count": len(cams),
+        "cameras": [
+            {
+                "short_name": c.short_name,
+                "long_name": c.long_name,
+                "highlight_seconds": c.highlight_seconds,
+                "buffer_seconds": c.buffer_seconds,
+            }
+            for c in cams
+        ],
+    }
+
+
+# Registered unconditionally, unlike /replay: with no cameras there is nothing
+# to stream, but the phone still deserves an answer that explains itself. A bad
+# config gives 503 "camera configuration unavailable: ..." instead of a 404 that
+# is indistinguishable from a wrong URL. Must come before the /{court} catch-all
+# route below, which it does by registration order.
+app.include_router(make_cameras_router(_camera_list))       # PBE_API_TOKEN from .env
+if _cam_cfg is not None:
+    print(f"[startup] camera names wired: {[c.short_name for c in _cam_cfg.cameras]}")
+else:
+    print("[startup] camera names wired, but config is unloadable -> /cameras returns 503")
+# ---------------------------------------------------------------------------
 
 class ScoreUpdate(BaseModel):
     matchID: str
@@ -51,6 +159,11 @@ kitchen_state: Dict[str, List[Dict[str, Any]]] = {}
 # --- Replay MP4 state (per-court) ---
 # The most recently uploaded replay for a court.
 replay_state: Dict[str, Dict[str, Any]] = {}
+
+# --- Highlight Clip state (Facility mode), per-court ---
+# SEPARATE system from kitchen; kitchen is only a pattern being reused, never a dependency.
+# Each record: shareId, fileName, filePath, staticURL, createdUnix, expiresUnix.
+highlight_state: Dict[str, List[Dict[str, Any]]] = {}
 
 # --- Server connection / QR state ---
 SERVER_PORT = int(os.environ.get("PBEYE_PORT", "8080"))  # set to the port you run uvicorn on
@@ -81,6 +194,65 @@ def _detect_local_ipv4() -> str:
             pass
     return ip
 
+_azc: Optional[AsyncZeroconf] = None
+_zc_info: Optional[ServiceInfo] = None
+
+
+async def _bonjour_register(ip: str) -> None:
+    """Advertise this server as _pbeye._tcp so phones can find it without
+    provisioning. Never fatal: a discovery failure must not take down the
+    scoreboard, it only means clients fall back to a provisioned URL.
+
+    Async because the sync Zeroconf API deadlocks when called from inside a
+    running event loop (raises EventLoopBlocked with an empty message)."""
+    global _azc, _zc_info
+
+    if not BONJOUR_ENABLED:
+        print("[startup] bonjour disabled by PBEYE_BONJOUR=0")
+        return
+
+    if _is_unusable_ip(ip):
+        print(f"[startup] bonjour NOT advertised: unusable IP {ip!r}")
+        return
+
+    try:
+        await _bonjour_unregister()
+
+        _zc_info = ServiceInfo(
+            BONJOUR_SERVICE_TYPE,
+            f"{BONJOUR_INSTANCE_NAME}.{BONJOUR_SERVICE_TYPE}",
+            addresses=[socket.inet_aton(ip)],
+            port=SERVER_PORT,
+            properties={
+                "facility": FACILITY_NAME,
+                "path": "/api/entitlement",
+                "ver": "1",
+            },
+            server=f"{BONJOUR_INSTANCE_NAME.lower()}.local.",
+        )
+
+        _azc = AsyncZeroconf(interfaces=InterfaceChoice.All)
+        await _azc.async_register_service(_zc_info)
+        print(f"[startup] bonjour advertised: {BONJOUR_INSTANCE_NAME} at {ip}:{SERVER_PORT}")
+    except Exception as e:
+        _azc = None
+        _zc_info = None
+        print(f"[startup] bonjour NOT advertised: {type(e).__name__}: {e}")
+
+
+async def _bonjour_unregister() -> None:
+    """Idempotent. Safe to call when nothing was ever registered."""
+    global _azc, _zc_info
+    try:
+        if _azc is not None and _zc_info is not None:
+            await _azc.async_unregister_service(_zc_info)
+        if _azc is not None:
+            await _azc.async_close()
+    except Exception:
+        pass
+    finally:
+        _azc = None
+        _zc_info = None
 
 def _build_base_url(ip: str) -> str:
     # iOS expects baseURL = http://IP:PORT and courtID = court1
@@ -285,6 +457,79 @@ def clear_kitchen_images(court: str, reason: str = "manual") -> None:
     get_queue(court).put_nowait(msg)
 
 
+# ---- Highlight Clip helpers (Facility mode) ----
+# Built the same SHAPE as the kitchen helpers, but on their own highlight_state.
+# Nothing here reads or writes kitchen state.
+
+def _highlight_host_base() -> str:
+    """Scheme+host+port for building QR/retrieval URLs. Uses detected LAN IP so an
+    IP change does not brick retrieval; never hardcodes an address."""
+    ip = _server_ip if (_server_ip and not _is_unusable_ip(_server_ip)) else _detect_local_ipv4()
+    return f"http://{ip}:{SERVER_PORT}"
+
+
+def highlight_count(court: str) -> int:
+    """Measured, never maintained: the count IS len(live clips), computed fresh."""
+    return len(highlight_state.get(court) or [])
+
+
+def _emit_highlight_count(court: str, reason: str) -> None:
+    msg = json.dumps({
+        "type": "highlight_count_changed",
+        "court": court,
+        "count": highlight_count(court),
+        "reason": reason,
+    })
+    get_queue(court).put_nowait(msg)
+
+
+def _prune_expired_highlights(court: str, now: Optional[float] = None) -> int:
+    now = time.time() if now is None else now
+    items = highlight_state.get(court) or []
+    if not items:
+        return 0
+
+    kept: List[Dict[str, Any]] = []
+    expired: List[Dict[str, Any]] = []
+    for clip in items:
+        if now >= float(clip.get("expiresUnix", 0.0)):
+            expired.append(clip)
+        else:
+            kept.append(clip)
+
+    if not expired:
+        return 0
+
+    for clip in expired:
+        try:
+            fp = clip.get("filePath")
+            if fp:
+                Path(fp).unlink(missing_ok=True)
+        except Exception:
+            pass
+
+    highlight_state[court] = kept
+    _emit_highlight_count(court, reason="lifecycle")
+    return len(expired)
+
+
+def clear_highlights(court: str, reason: str = "manual") -> int:
+    """Clear all: wipe the court's collection. Best-effort file delete."""
+    items = highlight_state.get(court) or []
+    n = len(items)
+    for clip in items:
+        try:
+            fp = clip.get("filePath")
+            if fp:
+                Path(fp).unlink(missing_ok=True)
+        except Exception:
+            pass
+
+    highlight_state[court] = []
+    _emit_highlight_count(court, reason=reason)
+    return n
+
+
 # ---- Replay helpers ----
 def set_replay(court: str, payload: Dict[str, Any]) -> None:
     replay_state[court] = payload
@@ -461,6 +706,21 @@ async def api_server_connection():
         "port": SERVER_PORT,
     })
 
+@app.get("/api/entitlement")
+async def api_entitlement():
+    """Facility-granted entitlement. Reachability IS the proof: if the device
+    can call this, it is on the facility network. No login, no account."""
+    now = time.time()
+    return JSONResponse(
+        {
+            "entitled": True,
+            "facility": FACILITY_NAME,
+            "issuedUnix": now,
+            "expiresUnix": now + ENTITLEMENT_TTL_SECONDS,
+            "ttlSeconds": ENTITLEMENT_TTL_SECONDS,
+        },
+        headers={"Cache-Control": "no-store, no-cache, must-revalidate, max-age=0"},
+    )
 
 @app.get("/api/server-qr.svg")
 async def api_server_qr_svg():
@@ -704,6 +964,213 @@ async def upload_replay_video(
 async def get_replay_video(court: str):
     return JSONResponse(replay_state.get(court) or {})
 
+
+# =====================================================================
+# Highlight Clip (Facility mode) endpoints
+# Flow: store on each HC press -> per-court QR -> retrieval page -> clear.
+# Local-WiFi retrieval only. Separate system from kitchen/replay.
+# =====================================================================
+
+def _store_highlight_bytes(court: str, data: bytes, ext: str = ".mov",
+                           max_life: Optional[int] = None,
+                           source_cam: Optional[str] = None) -> Dict[str, Any]:
+    """Store one highlight clip (already-captured bytes) into the court's
+    collection. Returns the record. Shared by the capture endpoint; mirrors the
+    durability rules (opaque id, per-court/per-clip path, TTL stamp)."""
+    share_id = uuid.uuid4().hex
+    stored_name = f"{share_id}{ext}"
+    out_dir = UPLOADS_DIR / court / "highlights"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_path = out_dir / stored_name
+    out_path.write_bytes(data)
+
+    now = time.time()
+    life = HIGHLIGHT_MAX_LIFECYCLE_SECONDS_DEFAULT if max_life is None else int(max_life)
+    static_url = f"/static/uploads/{court}/highlights/{stored_name}"
+    rec = {
+        "shareId": share_id,
+        "fileName": stored_name,
+        "filePath": str(out_path),
+        "staticURL": static_url,
+        "createdUnix": now,
+        "expiresUnix": now + float(life),
+        "sourceCam": source_cam,
+    }
+    highlight_state.setdefault(court, []).append(rec)
+    return rec
+
+
+def _capture_court_clips(court: str):
+    """Capture one clip PER HC-flagged camera for the court, pulled from that
+    camera's live buffer at its configured highlight_seconds.
+
+    Returns (clips, errors) where:
+      clips  = [(short_name, mov_bytes), ...] for cameras that produced a clip
+      errors = [(short_name, reason), ...]    for cameras that could not
+
+    One camera not being ready never aborts the others: it is skipped and
+    reported. Requires the buffer manager (real cameras) to be running."""
+    clips = []
+    errors = []
+    cams = _highlight_cameras_for(court)
+    if buffer_manager is None:
+        for c in cams:
+            errors.append((c.short_name, "no buffer manager (cameras not wired)"))
+        return clips, errors
+
+    for c in cams:
+        buf = buffer_manager.get(c.short_name)
+        if buf is None:
+            errors.append((c.short_name, "no buffer for camera"))
+            continue
+        if not buf.is_ready:
+            errors.append((c.short_name, "camera stream not ready"))
+            continue
+        try:
+            # Highlights bypass the replay endpoint's 10-35s cap: grab_bytes only
+            # bounds to the camera's own buffer, which is sized >= highlight_seconds.
+            mov_bytes, _start, _end = buf.grab_bytes(replay_seconds=c.highlight_seconds)
+            clips.append((c.short_name, mov_bytes))
+        except RuntimeError as e:
+            errors.append((c.short_name, str(e)))
+    return clips, errors
+
+
+@app.post("/api/{court}/highlight")
+async def capture_highlight(court: str, request: Request):
+    """HC press. Captures one clip from each HC-flagged camera's live buffer and
+    either stores them (Facility) or returns them (Personal), per the delivery
+    flag. This is the real production path — clips are camera views on the PC,
+    not an upload from the device.
+
+    Body (JSON, optional): {"delivery": "store" | "direct", "maxLifecycleSeconds": N}
+      store  (default) = Facility: keep the clips for QR pickup; returns ids+count+url
+      direct           = Personal: return the clip bytes for the device to save to Photos
+    """
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    delivery = (body.get("delivery") or "store").lower()
+    max_life = body.get("maxLifecycleSeconds")
+
+    clips, errors = _capture_court_clips(court)
+
+    if not clips:
+        # Nothing captured — tell the caller why (per camera), 503 = not ready.
+        raise HTTPException(
+            status_code=503,
+            detail={"error": "no clips captured", "cameras": [
+                {"cam": cam, "reason": reason} for cam, reason in errors]},
+        )
+
+    if delivery == "direct":
+        # Personal: return the clips inline (base64) for the device to save.
+        import base64
+        return {
+            "ok": True,
+            "delivery": "direct",
+            "clips": [
+                {"sourceCam": cam, "bytes": len(b),
+                 "mov_base64": base64.b64encode(b).decode("ascii")}
+                for cam, b in clips
+            ],
+            "captured": len(clips),
+            "skipped": [{"cam": cam, "reason": reason} for cam, reason in errors],
+        }
+
+    # Facility (store): file each clip into the court collection.
+    stored = []
+    for cam, b in clips:
+        rec = _store_highlight_bytes(court, b, ext=".mov",
+                                     max_life=max_life, source_cam=cam)
+        stored.append({"shareId": rec["shareId"], "sourceCam": cam,
+                       "bytes": len(b)})
+    _emit_highlight_count(court, reason="added")
+
+    return {
+        "ok": True,
+        "delivery": "store",
+        "url": f"{_highlight_host_base()}/{court}/highlights",
+        "count": highlight_count(court),
+        "captured": len(stored),
+        "clips": stored,
+        "skipped": [{"cam": cam, "reason": reason} for cam, reason in errors],
+    }
+
+
+@app.get("/api/{court}/highlights")
+async def get_highlights(court: str):
+    """Live clips + count for the court (for the overlay/badge)."""
+    _prune_expired_highlights(court)
+    items = highlight_state.get(court) or []
+    public = [
+        {
+            "shareId": c["shareId"],
+            "staticURL": c["staticURL"],
+            "createdUnix": c["createdUnix"],
+            "expiresUnix": c["expiresUnix"],
+        }
+        for c in items
+    ]
+    return JSONResponse(
+        {"count": len(public), "clips": public, "url": f"{_highlight_host_base()}/{court}/highlights"},
+        headers={"Cache-Control": "no-store, no-cache, must-revalidate, max-age=0"},
+    )
+
+
+@app.get("/api/{court}/highlights-qr.svg")
+async def highlights_qr(court: str):
+    """QR encoding the per-court retrieval page URL. Stable across presses."""
+    url = f"{_highlight_host_base()}/{court}/highlights"
+    svg = _make_qr_svg(url)
+    return Response(content=svg, media_type="image/svg+xml")
+
+
+@app.post("/api/{court}/highlights/clear")
+async def clear_highlights_endpoint(court: str):
+    """Clear all: wipe the court's collection."""
+    n = clear_highlights(court, reason="manual")
+    return {"ok": True, "cleared": n, "count": highlight_count(court)}
+
+
+@app.get("/{court}/highlights", response_class=HTMLResponse)
+async def highlights_page(court: str, request: Request):
+    """Player-facing retrieval page (the QR target). Grab-and-go; delivery differs
+    by platform (iOS zip + app nudge, Android sequential downloads). Local-WiFi only."""
+    _prune_expired_highlights(court)
+    items = highlight_state.get(court) or []
+    platform = _detect_platform(request.headers.get("user-agent", ""))
+    return HTMLResponse(build_highlights_html(court, items, platform=platform))
+
+
+@app.get("/api/{court}/highlights.zip")
+async def download_highlights_zip(court: str):
+    """Bundle all live clips for the court into one zip for a single download."""
+    _prune_expired_highlights(court)
+    items = highlight_state.get(court) or []
+    if not items:
+        raise HTTPException(status_code=404, detail="No clips available for this court.")
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_STORED) as zf:
+        for i, c in enumerate(items, start=1):
+            fp = c.get("filePath")
+            if not fp:
+                continue
+            p = Path(fp)
+            if not p.exists():
+                continue
+            ext = p.suffix.lower() or ".mp4"
+            zf.write(str(p), arcname=f"{court}_highlight_{i}{ext}")
+
+    buf.seek(0)
+    headers = {
+        "Content-Disposition": f'attachment; filename="{court}_highlights.zip"',
+        "Cache-Control": "no-store",
+    }
+    return Response(content=buf.getvalue(), media_type="application/zip", headers=headers)
+
 @app.post("/api/{court}/replay-controls")
 async def post_replay_controls(court: str, payload: Dict[str, Any]):
     """
@@ -780,6 +1247,134 @@ async def post_replay_controls(court: str, payload: Dict[str, Any]):
 
     update_replay_meta(court, clip_id, meta_patch)
     return {"ok": True, "appliedToClipId": replay_state.get(court, {}).get("clipId"), "metaPatch": meta_patch}
+
+
+def _detect_platform(user_agent: str) -> str:
+    """Coarse platform bucket for the retrieval page. 'ios' covers iPhone/iPad."""
+    ua = (user_agent or "").lower()
+    if "android" in ua:
+        return "android"
+    if any(k in ua for k in ("iphone", "ipad", "ipod")):
+        return "ios"
+    # iPadOS Safari can report as Mac; treat touch-Mac as iOS-like is overkill here.
+    return "other"
+
+
+def build_highlights_html(court: str, items: List[Dict[str, Any]], platform: str = "other") -> str:
+    """Player-facing grab-and-go retrieval page. Download button is first (the court
+    is for playing, not reviewing). Delivery differs by platform:
+      - iOS/iPadOS Safari: ONE zip (reliable single download) + encourage the app for
+        one-tap saving straight to Photos. A reliable download + helpful upsell reads as
+        a quality system, vs. intermittent multi-download which reads as broken.
+      - Android: individual sequential downloads on one tap (reliable there; no zip, no
+        extract step; separate videos land in the gallery).
+
+    Branding: white page, Pickleball Eye mark at top, byP4D at the bottom, black
+    download button with #EAFF32 text (the yellow sampled from the ball in the logo)."""
+    cache_bust = str(int(time.time()))
+    _m = re.fullmatch(r"court(\d+)", court, flags=re.IGNORECASE)
+    court_label = f"Court {_m.group(1)}" if _m else court.upper()
+
+    n = len(items)
+    clip_word = "clip" if n == 1 else "clips"
+
+    if not items:
+        body = '<p class="empty">No clips yet. Press the highlight clips button courtside to capture one.</p>'
+        script = ""
+    elif platform == "android":
+        # Individual sequential downloads via one button.
+        urls = [f'{c["staticURL"]}?v={cache_bust}' for c in items]
+        js_list = ",".join(f'"{u}"' for u in urls)
+        body = f'''
+      <a class="save" href="#" onclick="downloadAll();return false;">Download {n} {clip_word}</a>
+      <p class="sub">{n} {clip_word} from {court_label}. They'll save to your device \u2014 review them later.</p>'''
+        script = f'''
+  <script>
+    var CLIPS = [{js_list}];
+    function downloadAll() {{
+      CLIPS.forEach(function(u, i) {{
+        setTimeout(function() {{
+          var a = document.createElement('a');
+          a.href = u;
+          a.download = '{court}_highlight_' + (i+1) + '.mp4';
+          document.body.appendChild(a);
+          a.click();
+          document.body.removeChild(a);
+        }}, i * 700);
+      }});
+    }}
+  </script>'''
+    else:
+        # iOS/iPadOS (and unknown): one reliable zip + app encouragement.
+        zip_url = f'/api/{court}/highlights.zip?v={cache_bust}'
+        body = f'''
+      <a class="save" href="{zip_url}" download="{court}_highlights.zip">Download {n} {clip_word}</a>
+      <p class="sub">{n} {clip_word} from {court_label}.</p>
+      <div class="appcard">
+        <div class="appttl">Want them straight in your Photos?</div>
+        <div class="apptxt">Get the Pickleball Eye app to download your clips directly into your Photos library \u2014 one tap, every time.</div>
+      </div>'''
+        script = ""
+
+    return f'''<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#ffffff">
+  <title>Pickleball Eye \u2014 Highlights {court_label}</title>
+  <style>
+    :root {{ --pbe-yellow: #EAFF32; }}
+    * {{ box-sizing: border-box; }}
+    html, body {{ background:#ffffff; }}
+    body {{
+      margin:0; color:#000;
+      font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Arial,sans-serif;
+      display:flex; flex-direction:column; min-height:100vh;
+      -webkit-text-size-adjust:100%;
+    }}
+    .wrap {{
+      flex:1 0 auto; width:100%; max-width:560px; margin:0 auto;
+      padding:28px 20px 8px; text-align:center;
+    }}
+    .logo {{ display:block; width:100%; max-width:240px; height:auto; margin:0 auto 18px; }}
+    h1 {{ font-size:20px; font-weight:700; margin:0 0 4px; color:#000; letter-spacing:.2px; }}
+    .court {{ font-size:15px; font-weight:600; color:#000; opacity:.65; margin:0 0 26px; }}
+
+    a.save {{
+      display:block; text-align:center; padding:20px 18px;
+      background:#000; color:var(--pbe-yellow); text-decoration:none;
+      border-radius:14px; font-weight:800; font-size:19px; letter-spacing:.3px;
+      border:2px solid #000; -webkit-tap-highlight-color:transparent;
+    }}
+    a.save:active {{ background:#1a1a1a; }}
+
+    .sub {{ font-size:14px; color:#000; opacity:.7; line-height:1.45; margin:16px 0 0; }}
+    .empty {{ font-size:16px; color:#000; opacity:.6; margin:48px 0; }}
+
+    .appcard {{
+      margin-top:26px; padding:18px; background:#fff;
+      border:2px solid #000; border-radius:14px; text-align:left;
+    }}
+    .appttl {{ font-weight:800; font-size:15px; color:#000; margin-bottom:6px; }}
+    .apptxt {{ font-size:14px; color:#000; opacity:.8; line-height:1.45; }}
+
+    footer {{ flex-shrink:0; padding:28px 20px calc(26px + env(safe-area-inset-bottom)); text-align:center; }}
+    .byp4d {{ display:block; width:100%; max-width:190px; height:auto; margin:0 auto; }}
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <img class="logo" src="/static/brand/PickleballEyeWithLogo3x.png?v={cache_bust}" alt="Pickleball Eye"/>
+    <h1>Your Highlights</h1>
+    <p class="court">{court_label}</p>
+    {body}
+  </div>
+  <footer>
+    <img class="byp4d" src="/static/brand/byP4D.png?v={cache_bust}" alt="by Pickleball4D"/>
+  </footer>{script}
+</body>
+</html>'''
 
 
 def build_tv_html(court: str) -> str:
@@ -1084,6 +1679,9 @@ def build_tv_html(court: str) -> str:
   // ---- Replay state ----
   let replay = null; // staticURL, etc.
   let currentReplayClipId = null;
+  let replayTimer = null; // auto-clear replay back to score after N seconds
+
+  const REPLAY_MAX_MS = 10000; // play replay for 10s, then return to score
 
   function applyReplayMeta(meta) {{
     if (!replayVideoEl || !meta) return;
@@ -1155,6 +1753,13 @@ def build_tv_html(court: str) -> str:
     }}
   }}
 
+  function stopReplayTimer() {{
+    if (replayTimer) {{
+      clearTimeout(replayTimer);
+      replayTimer = null;
+    }}
+  }}
+
   function secondsUntilExpires(img) {{
     const now = Date.now() / 1000.0;
     const exp = Number(img.expiresUnix ?? 0);
@@ -1213,6 +1818,7 @@ def build_tv_html(court: str) -> str:
     currentReplayClipId = payload.clipId || null;
 
     stopKitchenTimer();
+    stopReplayTimer();          // reset if a replay was already playing
     showMode("replay");
 
     const src = `${{payload.staticURL}}?v=${{Date.now()}}`;
@@ -1222,9 +1828,13 @@ def build_tv_html(court: str) -> str:
     applyReplayMeta(payload.meta || {{}});
 
     replayVideoEl.play().catch(() => {{}});
+
+    // Play for REPLAY_MAX_MS, then tear down (falls back to score / kitchen).
+    replayTimer = setTimeout(() => {{ exitReplayMode(); }}, REPLAY_MAX_MS);
   }}
 
   function exitReplayMode() {{
+    stopReplayTimer();
     replay = null;
     currentReplayClipId = null;
 
@@ -1415,6 +2025,8 @@ async def _startup_tasks():
                 now = time.time()
                 for court, _ in list(kitchen_state.items()):
                     _prune_expired_kitchen_images(court, now=now)
+                for court, _ in list(highlight_state.items()):
+                    _prune_expired_highlights(court, now=now)
             except Exception:
                 pass
             await asyncio.sleep(1.0)
@@ -1428,12 +2040,17 @@ async def _startup_tasks():
                     _server_ip = new_ip
                     _server_url, _server_display_text = _compute_connection_strings(_server_ip)
                     _server_last_change_unix = time.time()
+                    await _bonjour_register(_server_ip)
             except Exception:
                 pass
             await asyncio.sleep(60.0)
-
+            
+    await _bonjour_register(_server_ip)
     asyncio.create_task(sweep_loop())
     asyncio.create_task(ip_monitor_loop())
+    if buffer_manager is not None:
+        buffer_manager.start_all()
+        print(f"[startup] replay buffers started: {[b.cam.short_name for b in buffer_manager.buffers]}")
     print("==============================================")
     print(f"THIS IS THE SERVER IP ADDRESS: {_server_ip}")
     print(f"THIS IS THE SERVER PORT: {SERVER_PORT}")
@@ -1441,3 +2058,8 @@ async def _startup_tasks():
     print("==============================================")
 
 
+@app.on_event("shutdown")
+async def _shutdown_tasks():
+    await _bonjour_unregister()
+    if buffer_manager is not None:
+        buffer_manager.stop_all()

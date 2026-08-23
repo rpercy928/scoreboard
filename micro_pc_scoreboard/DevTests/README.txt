@@ -1,0 +1,1 @@
+These tests need to be in the same directory as the program files to run them.  Move the ones you want to run.

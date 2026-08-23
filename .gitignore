@@ -1,0 +1,32 @@
+# ---- Secrets: never commit ----
+.env
+*.env
+cameraAccess.env
+
+# ---- Python ----
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# ---- Generated at runtime ----
+logs/
+*.log
+static/uploads/
+
+# ---- macOS ----
+.DS_Store
+
+# ---- Large binaries / installers ----
+# Git is not a package mirror or a media store. These bloat history
+# permanently: once committed, a blob stays in every clone forever.
+python-packages/
+*.whl
+*.exe
+*.mov
+*.mp4
+
+# ---- Old copies ----
+# Git history IS the archive. Keeping hand-named copies alongside it
+# means two sources of truth and neither one trustworthy.
+archive/

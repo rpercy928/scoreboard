@@ -1,0 +1,8 @@
+Setup PC
+1) Use USB stick and install python
+2) create virtual ???
+3) load Blue Iris
+4 Add user id and  password in blue iris tab Users
+5) Edit .env file password and token
+6) pip install python-dotenv
+7) 

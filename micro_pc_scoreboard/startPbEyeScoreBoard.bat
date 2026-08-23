@@ -3,6 +3,7 @@ cd /d C:\micro_PC_scoreboard
 
 REM Start PickleballEye server using the virtual environment in separate window
 set PBEYE_PORT=8080
+set KITCHEN_MAX_LIFECYCLE_SECONDS=10
 
 start "PickleballEye Server" cmd /k "%CD%\.venv\Scripts\python.exe -m uvicorn app:app --host 0.0.0.0 --port 8080"
 

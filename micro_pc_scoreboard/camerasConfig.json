@@ -1,0 +1,92 @@
+{
+  "_comment": "Pickleball Eye camera config. One entry per camera. Secrets (username/password) live in cameraAccess.env, NOT here. Edit the values below, then save. The loader will check this file on startup and tell you in plain English if anything is wrong. The fields starting with _ are notes for you and are ignored by the program.",
+
+  "replay_seconds": 30,
+  "_comment_replay_seconds": "GLOBAL Rapid Replay length: how many seconds a replay hands back. Change it here in one place. Each camera keeps replay_seconds + buffer_headroom_seconds in memory unless it has a longer highlight clip (see include_in_highlight / highlight_seconds).",
+
+  "buffer_headroom_seconds": 10,
+  "_comment_buffer_headroom_seconds": "GLOBAL keyframe headroom kept beyond the largest clip a camera produces, so clips start on a clean keyframe. Used to be a hardcoded +10; now tunable here.",
+
+  "_comment_highlight": "Highlight Clip (HC) fields are PER CAMERA and optional. include_in_highlight (true/false) decides whether a camera produces a clip when the HC button is pressed. highlight_seconds is that clip's length (the overhead camera may want a long value like 120). A camera's buffer is DERIVED as max(replay_seconds, highlight_seconds) + buffer_headroom_seconds, so you never set the buffer directly and it can never be too small. An optional per-camera replay_seconds overrides the global RR length for just that camera.",
+
+  "cameras": [
+    {
+      "short_name": "C1NB",
+      "long_name": "Court 1 - North Baseline",
+      "court": "court1",
+      "ip": "192.168.8.66",
+      "rtsp_port": 554,
+      "rtsp_path": "/Streaming/Channels/101",
+      "enabled": true,
+      "include_in_highlight": false,
+
+      "_comment_ip": "Look this up once you know it. It's the address Blue Iris connects to for this camera.",
+      "_comment_rtsp_path": "/Streaming/Channels/101 is the Hikvision main-stream default. If Blue Iris uses a different path, copy that here instead.",
+      "_comment_rtsp_port": "554 is the Hikvision RTSP default. Only change if your camera uses a different port.",
+      "_comment_enabled": "Set to false to make the app skip this camera without deleting the entry.",
+      "_comment_include_in_highlight": "false = baseline camera is RR-only, not part of a Highlight Clip press."
+    },
+
+    {
+      "short_name": "C1BN",
+      "long_name": "Court1 North Baseline",
+      "court": "court1",
+      "ip": "192.168.8.11",
+      "rtsp_port": 554,
+      "rtsp_path": "/Streaming/Channels/101",
+      "enabled": true,
+      "include_in_highlight": true,
+      "highlight_seconds": 45
+    }, 
+
+    {
+      "short_name": "C1BS",
+      "long_name": "Court1 South Baseline",
+      "court": "court1",
+      "ip": "192.168.8.12",
+      "rtsp_port": 554,
+      "rtsp_path": "/Streaming/Channels/101",
+      "enabled": true,
+      "include_in_highlight": true,
+      "highlight_seconds": 45
+    }, 
+    
+    {
+      "short_name": "C1EN",
+      "long_name": "Court1 East Sideline North end",
+      "court": "court1",
+      "ip": "192.168.8.13",
+      "rtsp_port": 554,
+      "rtsp_path": "/Streaming/Channels/101",
+      "enabled": true,
+      "include_in_highlight": true,
+      "highlight_seconds": 45
+    },  
+    
+    {
+      "short_name": "C1WN",
+      "long_name": "Court1 West Sideline North end",
+      "court": "court1",
+      "ip": "192.168.8.14",
+      "rtsp_port": 554,
+      "rtsp_path": "/Streaming/Channels/101",
+      "enabled": true,
+      "include_in_highlight": false,
+      "highlight_seconds": 45,
+      "_comment_hc": "Sideline camera IS in the highlight set; short 20s clip. Buffer derives to max(30,20)+10 = 40s."
+     },
+
+    {
+      "short_name": "C1OH",
+      "long_name": "Court1 Overhead",
+      "court": "court1",
+      "ip": "192.168.8.15",
+      "rtsp_port": 554,
+      "rtsp_path": "/Streaming/Channels/101",
+      "enabled": true,
+      "include_in_highlight": true,
+      "highlight_seconds": 120,
+      "_comment_oh": "Overhead camera: long 120s highlight clip. Buffer derives to max(30,120)+10 = 130s in memory for this camera alone."
+    }
+  ]
+}
