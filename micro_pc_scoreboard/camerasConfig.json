@@ -39,12 +39,13 @@
     }, 
     
     {
-      "short_name": "C1EN",
-      "long_name": "Court1 East Sideline North end",
-      "court": "court1",
-      "ip": "192.168.8.13",
-      "rtsp_port": 554,
-      "rtsp_path": "/Streaming/Channels/101",
+        "short_name": "C1EN",
+        "long_name": "Court1 East Sideline North end",
+        "court": "court1",
+        "ip": "192.168.8.13",
+        "rtsp_port": 554,
+        "rtsp_path": "/cam/realmonitor?channel=1&subtype=0",
+        "_comment_rtsp_path_C1EN": "EmpireTech (rebranded Dahua) — NOT the Hikvision /Streaming/Channels/101 path. Dahua firmware 404s on that. Verified with ffprobe: hevc 1920x1080 30fps.",
       "enabled": true,
       "include_in_highlight": false
     },  
