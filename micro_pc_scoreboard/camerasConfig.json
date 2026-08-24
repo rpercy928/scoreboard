@@ -11,14 +11,14 @@
 
   "cameras": [
     {
-      "short_name": "C1NB",
-      "long_name": "Court 1 - North Baseline",
-      "court": "court1",
-      "ip": "192.168.8.66",
-      "rtsp_port": 554,
-      "rtsp_path": "/Streaming/Channels/101",
-      "enabled": true,
-      "include_in_highlight": false,
+        "short_name": "C1BN",
+        "long_name": "Court1 North Baseline",
+        "court": "court1",
+        "ip": "192.168.8.11",
+        "rtsp_port": 554,
+        "rtsp_path": "/Streaming/Channels/101",
+        "enabled": true,
+        "include_in_highlight": false,
 
       "_comment_ip": "Look this up once you know it. It's the address Blue Iris connects to for this camera.",
       "_comment_rtsp_path": "/Streaming/Channels/101 is the Hikvision main-stream default. If Blue Iris uses a different path, copy that here instead.",
@@ -28,18 +28,6 @@
     },
 
     {
-      "short_name": "C1BN",
-      "long_name": "Court1 North Baseline",
-      "court": "court1",
-      "ip": "192.168.8.11",
-      "rtsp_port": 554,
-      "rtsp_path": "/Streaming/Channels/101",
-      "enabled": true,
-      "include_in_highlight": true,
-      "highlight_seconds": 45
-    }, 
-
-    {
       "short_name": "C1BS",
       "long_name": "Court1 South Baseline",
       "court": "court1",
@@ -47,8 +35,7 @@
       "rtsp_port": 554,
       "rtsp_path": "/Streaming/Channels/101",
       "enabled": true,
-      "include_in_highlight": true,
-      "highlight_seconds": 45
+      "include_in_highlight": false
     }, 
     
     {
@@ -59,8 +46,7 @@
       "rtsp_port": 554,
       "rtsp_path": "/Streaming/Channels/101",
       "enabled": true,
-      "include_in_highlight": true,
-      "highlight_seconds": 45
+      "include_in_highlight": false
     },  
     
     {
@@ -71,9 +57,7 @@
       "rtsp_port": 554,
       "rtsp_path": "/Streaming/Channels/101",
       "enabled": true,
-      "include_in_highlight": false,
-      "highlight_seconds": 45,
-      "_comment_hc": "Sideline camera IS in the highlight set; short 20s clip. Buffer derives to max(30,20)+10 = 40s."
+      "include_in_highlight": false
      },
 
     {
