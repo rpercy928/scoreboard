@@ -86,12 +86,19 @@ def make_buffer_router(
         if code == 404:
             raise HTTPException(status_code=404, detail=f"unknown camera '{cam}'")
         if code == 503:
+            st = buf.status() if buf is not None else {}
+            print(f"[replay] 503 {cam}: not ready (state={st.get('state')}, "
+                  f"error={st.get('error') or 'none'})")
             raise HTTPException(status_code=503, detail=f"camera '{cam}' stream not ready")
 
         try:
             data, start, end = buf.grab_bytes(replay_seconds=seconds)
         except RuntimeError as e:                         # lost readiness in a race
+            print(f"[replay] 503 {cam}: {e}")
             raise HTTPException(status_code=503, detail=str(e))
+        except Exception as e:                            # never a raw traceback
+            print(f"[replay] 500 {cam}: {type(e).__name__}: {e}")
+            raise HTTPException(status_code=500, detail=f"clip failed: {e}")
 
         return Response(
             content=data,

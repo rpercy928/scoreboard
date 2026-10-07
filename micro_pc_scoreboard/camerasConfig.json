@@ -1,28 +1,32 @@
 {
-  "_comment": "Pickleball Eye camera config. One entry per camera. Secrets (username/password) live in cameraAccess.env, NOT here. Edit the values below, then save. The loader will check this file on startup and tell you in plain English if anything is wrong. The fields starting with _ are notes for you and are ignored by the program.",
+  "_comment": "Pickleball Eye camera config. One entry per camera. Secrets (username/password) live in cameraAccess.env, NOT here. Edit the values below, then save. The loader checks this file on startup and tells you in plain English if anything is wrong. Fields starting with _ are notes for you and are ignored by the program.",
+  "_comment_revised": "Revised September 28, 2026: baseline and overhead cameras moved to /stream0 after ffprobe showed the Dahua path was silently serving the low-resolution substream.",
 
   "replay_seconds": 30,
   "_comment_replay_seconds": "GLOBAL Rapid Replay length: how many seconds a replay hands back. Change it here in one place. Each camera keeps replay_seconds + buffer_headroom_seconds in memory unless it has a longer highlight clip (see include_in_highlight / highlight_seconds).",
 
   "buffer_headroom_seconds": 10,
-  "_comment_buffer_headroom_seconds": "GLOBAL keyframe headroom kept beyond the largest clip a camera produces, so clips start on a clean keyframe. Used to be a hardcoded +10; now tunable here.",
+  "_comment_buffer_headroom_seconds": "GLOBAL keyframe headroom kept beyond the largest clip a camera produces, so clips start on a clean keyframe.",
 
   "_comment_highlight": "Highlight Clip (HC) fields are PER CAMERA and optional. include_in_highlight (true/false) decides whether a camera produces a clip when the HC button is pressed. highlight_seconds is that clip's length (the overhead camera may want a long value like 120). A camera's buffer is DERIVED as max(replay_seconds, highlight_seconds) + buffer_headroom_seconds, so you never set the buffer directly and it can never be too small. An optional per-camera replay_seconds overrides the global RR length for just that camera.",
 
+  "_comment_rtsp_paths": "Two camera families are in use, and each needs its own rtsp_path. (1) Baseline and overhead cameras (Real HD and VIKYLIN; firmware reports 'RTSP/RTP stream from icamra ipc' or 'from ipc'): main stream is /stream0. These cameras IGNORE the Dahua path /cam/realmonitor?channel=1&subtype=0 and silently return the low-resolution substream (704x576, 15 fps) for any subtype value, so never use it on them. (2) Sideline cameras use the Hikvision main-stream path /Streaming/Channels/101. To check any camera, run on the PC: ffprobe -rtsp_transport tcp -select_streams v -show_entries packet=pts,dts,flags -read_intervals %+#100 -of csv \"rtsp://USER:PASS@IP:554/PATH\" and read the 'Stream #0:0: Video:' line for codec, resolution, and fps.",
+
+  "_comment_rtsp_port": "554 is the RTSP default for every camera here. Only change it if a camera is set to a different port.",
+
   "cameras": [
     {
-        "short_name": "C1BN",
-        "long_name": "Court1 North Baseline",
-        "court": "court1",
-        "ip": "192.168.8.11",
-        "rtsp_port": 554,
-        "rtsp_path": "/Streaming/Channels/101",
-        "enabled": true,
-        "include_in_highlight": false,
+      "short_name": "C1BN",
+      "long_name": "Court1 North Baseline",
+      "court": "court1",
+      "ip": "192.168.8.11",
+      "rtsp_port": 554,
+      "rtsp_path": "/stream0",
+      "_comment_camera": "VIKYLIN 6MP Mini PTZ. ffprobe /stream0 on Sep 28: h264 1920x1080 60 fps, 'icamra ipc', clean timing. Camera clock resets on power loss (use PC Sync or NTP). PTZ: keep Preset 1 + Power Up = Preset 1 + manual focus so aim does not drift.",
+      "enabled": true,
+      "include_in_highlight": false,
+      "highlight_seconds": 30,
 
-      "_comment_ip": "Look this up once you know it. It's the address Blue Iris connects to for this camera.",
-      "_comment_rtsp_path": "/Streaming/Channels/101 is the Hikvision main-stream default. If Blue Iris uses a different path, copy that here instead.",
-      "_comment_rtsp_port": "554 is the Hikvision RTSP default. Only change if your camera uses a different port.",
       "_comment_enabled": "Set to false to make the app skip this camera without deleting the entry.",
       "_comment_include_in_highlight": "false = baseline camera is RR-only, not part of a Highlight Clip press."
     },
@@ -33,23 +37,26 @@
       "court": "court1",
       "ip": "192.168.8.12",
       "rtsp_port": 554,
-      "rtsp_path": "/Streaming/Channels/101",
+      "rtsp_path": "/stream0",
+      "_comment_camera": "Real HD 6MP Mini PTZ. ffprobe /stream0 on Sep 28: h264 1920x1080 60 fps, 'icamra ipc'. Probe showed dropped frames (about a third missing in places); check encode settings if replays look choppy.",
       "enabled": true,
-      "include_in_highlight": false
-    }, 
-    
+      "include_in_highlight": false,
+      "highlight_seconds": 30
+    },
+
     {
-        "short_name": "C1EN",
-        "long_name": "Court1 East Sideline North end",
-        "court": "court1",
-        "ip": "192.168.8.13",
-        "rtsp_port": 554,
-        "rtsp_path": "/cam/realmonitor?channel=1&subtype=0",
-        "_comment_rtsp_path_C1EN": "EmpireTech (rebranded Dahua) — NOT the Hikvision /Streaming/Channels/101 path. Dahua firmware 404s on that. Verified with ffprobe: hevc 1920x1080 30fps.",
+      "short_name": "C1EN",
+      "long_name": "Court1 East Sideline North end",
+      "court": "court1",
+      "ip": "192.168.8.13",
+      "rtsp_port": 554,
+      "rtsp_path": "/Streaming/Channels/101",
+      "_comment_camera": "Sideline camera, Hikvision main-stream path. Not re-probed Sep 28.",
       "enabled": true,
-      "include_in_highlight": false
-    },  
-    
+      "include_in_highlight": false,
+      "highlight_seconds": 30
+    },
+
     {
       "short_name": "C1WN",
       "long_name": "Court1 West Sideline North end",
@@ -57,9 +64,37 @@
       "ip": "192.168.8.14",
       "rtsp_port": 554,
       "rtsp_path": "/Streaming/Channels/101",
+      "_comment_camera": "Sideline camera, Hikvision main-stream path. Not re-probed Sep 28.",
       "enabled": true,
-      "include_in_highlight": false
-     },
+      "include_in_highlight": false,
+      "highlight_seconds": 30
+    },
+
+    {
+      "short_name": "C1ES",
+      "long_name": "Court1 East Sideline South end",
+      "court": "court1",
+      "ip": "192.168.8.16",
+      "rtsp_port": 554,
+      "rtsp_path": "/Streaming/Channels/101",
+      "_comment_camera": "Sideline camera, Hikvision main-stream path. Not re-probed Sep 28.",
+      "enabled": true,
+      "include_in_highlight": false,
+      "highlight_seconds": 30
+    },
+
+    {
+      "short_name": "C1WS",
+      "long_name": "Court1 West Sideline South end",
+      "court": "court1",
+      "ip": "192.168.8.17",
+      "rtsp_port": 554,
+      "rtsp_path": "/Streaming/Channels/101",
+      "_comment_camera": "Sideline camera, Hikvision main-stream path. Not re-probed Sep 28.",
+      "enabled": true,
+      "include_in_highlight": false,
+      "highlight_seconds": 30
+    },
 
     {
       "short_name": "C1OH",
@@ -67,7 +102,100 @@
       "court": "court1",
       "ip": "192.168.8.15",
       "rtsp_port": 554,
+      "rtsp_path": "/stream0",
+      "_comment_camera": "NOT SET UP YET. Assumed to match C3OH (VIKYLIN, /stream0). ffprobe on Sep 28 returned 401 Unauthorized: this camera's login does not match cameraAccess.env. Fix the camera password (or the env file), confirm with ffprobe, then set enabled to true.",
+      "enabled": false,
+      "include_in_highlight": true,
+      "highlight_seconds": 120,
+      "_comment_oh": "Overhead camera: long 120s highlight clip. Buffer derives to max(30,120)+10 = 130s in memory for this camera alone."
+    },
+
+    {
+      "short_name": "C3BN",
+      "long_name": "Court3 North Baseline",
+      "court": "court3",
+      "ip": "192.168.8.31",
+      "rtsp_port": 554,
+      "rtsp_path": "/stream0",
+      "_comment_camera": "Real HD 6MP Mini PTZ. ffprobe /stream0 on Sep 28: h264 1920x1080 60 fps, 'ipc', minor frame drops. PTZ: keep Preset 1 + Power Up = Preset 1 + manual focus so aim does not drift.",
+      "enabled": true,
+      "include_in_highlight": false,
+      "highlight_seconds": 30
+    },
+
+    {
+      "short_name": "C3BS",
+      "long_name": "Court3 South Baseline",
+      "court": "court3",
+      "ip": "192.168.8.32",
+      "rtsp_port": 554,
+      "rtsp_path": "/stream0",
+      "_comment_camera": "Real HD 6MP Mini PTZ. ffprobe /stream0 on Sep 28: h264 1920x1080 60 fps, 'icamra ipc'. Probe showed heavy dropped frames (one gap of about half a second); check encode settings if replays look choppy.",
+      "enabled": true,
+      "include_in_highlight": false,
+      "highlight_seconds": 30
+    },
+
+    {
+      "short_name": "C3EN",
+      "long_name": "Court3 East Sideline North end",
+      "court": "court3",
+      "ip": "192.168.8.33",
+      "rtsp_port": 554,
       "rtsp_path": "/Streaming/Channels/101",
+      "_comment_camera": "Sideline camera, Hikvision main-stream path. Not re-probed Sep 28.",
+      "enabled": true,
+      "include_in_highlight": false,
+      "highlight_seconds": 30
+    },
+
+    {
+      "short_name": "C3WN",
+      "long_name": "Court3 West Sideline North end",
+      "court": "court3",
+      "ip": "192.168.8.34",
+      "rtsp_port": 554,
+      "rtsp_path": "/Streaming/Channels/101",
+      "_comment_camera": "Sideline camera, Hikvision main-stream path. Not re-probed Sep 28.",
+      "enabled": true,
+      "include_in_highlight": false,
+      "highlight_seconds": 30
+    },
+
+    {
+      "short_name": "C3ES",
+      "long_name": "Court3 East Sideline South end",
+      "court": "court3",
+      "ip": "192.168.8.36",
+      "rtsp_port": 554,
+      "rtsp_path": "/Streaming/Channels/101",
+      "_comment_camera": "Sideline camera, Hikvision main-stream path. Not re-probed Sep 28.",
+      "enabled": true,
+      "include_in_highlight": false,
+      "highlight_seconds": 30
+    },
+
+    {
+      "short_name": "C3WS",
+      "long_name": "Court3 West Sideline South end",
+      "court": "court3",
+      "ip": "192.168.8.37",
+      "rtsp_port": 554,
+      "rtsp_path": "/Streaming/Channels/101",
+      "_comment_camera": "Sideline camera, Hikvision main-stream path. Not re-probed Sep 28.",
+      "enabled": true,
+      "include_in_highlight": false,
+      "highlight_seconds": 30
+    },
+
+    {
+      "short_name": "C3OH",
+      "long_name": "Court3 Overhead",
+      "court": "court3",
+      "ip": "192.168.8.35",
+      "rtsp_port": 554,
+      "rtsp_path": "/stream0",
+      "_comment_camera": "VIKYLIN 6MP. ffprobe /stream0 on Sep 28: HEVC (H.265) 3072x2048 25 fps, 'ipc', clean timing. Camera clock resets on power loss (use PC Sync or NTP). NOTE: this is the only HEVC camera. iPad playback of HEVC highlight clips is untested; if they fail, switch this camera's Video Compression to H264 in its web page.",
       "enabled": true,
       "include_in_highlight": true,
       "highlight_seconds": 120,

@@ -83,6 +83,11 @@ class Camera:
     replay_seconds: int = 0             # resolved RR length (own override or global)
     highlight_seconds: int = 0          # resolved HC length (0 if not in highlight)
     buffer_seconds: int = 0             # DERIVED: max(replay, highlight) + headroom
+    # Court-relative position read from the short name (B1, B2, SA, SA1, SA2,
+    # SB, SB1, SB2, OH). Old compass names are translated (C1BN -> B1). The
+    # short name itself is never changed; it stays the key for /replay, logs
+    # and clip file names. The iPad uses position to place the camera button.
+    position: str = ""
 
     @property
     def rtsp_url(self) -> str:
@@ -146,9 +151,39 @@ def _load_env() -> tuple[str, str]:
 # ---------------------------------------------------------------------------
 _IP_RE = re.compile(r"^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$")
 
-# short name convention from the spec: C + court number + position letters,
-# must start with a letter, cannot start with a number.
-_SHORT_NAME_RE = re.compile(r"^C\d+[A-Z]+$")
+# short name convention: C + court number + position code. The position code
+# starts with a letter and may end in a digit (C1B1, C1SA2, C3OH). Old compass
+# codes still match (C1BN, C1EN).
+_SHORT_NAME_RE = re.compile(r"^C(\d+)([A-Z][A-Z0-9]*)$")
+
+# Court-relative position codes. Named clockwise seen from above:
+# End 1, Side A, End 2, Side B (stand behind End 1 facing the court:
+# Side A is on your left).
+POSITION_CODES = ("B1", "B2", "SA", "SA1", "SA2", "SB", "SB1", "SB2", "OH")
+
+# Accepted alternatives -> position code. Old compass names translate with
+# End 1 = north and Side A = east (clockwise for a north-south court).
+# Reversed letters are accepted only where they cannot be confused with
+# another code (SB is always Side B, BS is always the old south baseline).
+_POSITION_ALIASES = {
+    # old compass names
+    "BN": "B1", "BS": "B2",
+    "EN": "SA1", "ES": "SA2", "WN": "SB1", "WS": "SB2",
+    "E": "SA", "W": "SB",
+    # reversed old names (unambiguous only)
+    "NB": "B1", "NE": "SA1", "SE": "SA2", "NW": "SB1", "SW": "SB2",
+    # reversed new names (unambiguous only)
+    "AS": "SA", "AS1": "SA1", "AS2": "SA2", "BS1": "SB1", "BS2": "SB2",
+    # overhead / kitchen camera
+    "KB": "OH",
+}
+
+
+def _position_from_code(code: str) -> Optional[str]:
+    """Position for the code part of a short name, or None if unknown."""
+    if code in POSITION_CODES:
+        return code
+    return _POSITION_ALIASES.get(code)
 
 
 def _require(cond: bool, msg: str) -> None:
@@ -291,15 +326,25 @@ def load_cameras() -> CameraSet:
         _require(
             not short_name[0].isdigit(),
             f"{where}: short_name '{short_name}' cannot begin with a number "
-            f"(Blue Iris rule — start it with a letter, e.g. C1NB).",
+            f"(Blue Iris rule — start it with a letter, e.g. C1B1).",
         )
-        if not _SHORT_NAME_RE.match(short_name):
+        m = _SHORT_NAME_RE.match(short_name)
+        if not m:
             # Warning-level convention issue, but we still raise so you catch typos early.
             raise CameraConfigError(
                 f"{where}: short_name '{short_name}' does not match the naming convention "
-                f"C + court number + position letters (e.g. C1NB, C1WB).\n"
+                f"C + court number + position code (e.g. C1B1, C1SA2, C1OH).\n"
                 f"  If this is intentional, tell me and we can relax this check."
             )
+        position = _position_from_code(m.group(2))
+        _require(
+            position is not None,
+            f"{where}: short_name '{short_name}' ends in '{m.group(2)}', which is not a "
+            f"known position.\n"
+            f"  Use one of: B1, B2 (baselines), SA or SA1/SA2 (Side A), "
+            f"SB or SB1/SB2 (Side B), OH (overhead).\n"
+            f"  Old compass names also work: BN, BS, EN, ES, WN, WS, E, W, KB.",
+        )
 
         # Unique short names.
         _require(
@@ -399,6 +444,7 @@ def load_cameras() -> CameraSet:
                 replay_seconds=cam_replay,
                 highlight_seconds=hc,
                 buffer_seconds=cam_buffer,
+                position=position,
             )
         )
 
@@ -408,6 +454,30 @@ def load_cameras() -> CameraSet:
             print(
                 f"[camera_config] Note: camera '{cam.short_name}' still has the "
                 f"placeholder IP 192.168.8.101 — update it once you know the real address."
+            )
+
+    # Each position may be used once per court, and a sideline has either one
+    # camera (SA) or two halves (SA1/SA2), never both.
+    by_court = {}
+    for cam in cameras:
+        by_court.setdefault(cam.court, []).append(cam)
+    for court, cams in by_court.items():
+        used = {}
+        for cam in cams:
+            _require(
+                cam.position not in used,
+                f"Court '{court}': cameras '{used.get(cam.position, '')}' and "
+                f"'{cam.short_name}' are both position {cam.position}. "
+                f"Each position can have only one camera per court.",
+            )
+            used[cam.position] = cam.short_name
+        for side in ("SA", "SB"):
+            halves = [p for p in (side + "1", side + "2") if p in used]
+            _require(
+                not (side in used and halves),
+                f"Court '{court}': '{used.get(side, '')}' covers the whole {side} sideline, "
+                f"but '{used.get(halves[0], '') if halves else ''}' covers half of it. "
+                f"Use either one camera ({side}) or two halves ({side}1 and {side}2).",
             )
 
     # The set-level buffer_seconds is the LARGEST per-camera buffer — i.e. the
@@ -442,6 +512,6 @@ if __name__ == "__main__":
         state = "enabled" if c.enabled else "disabled"
         inhc = "HC" if c.include_in_highlight else "  "
         hc_len = f"hc={c.highlight_seconds}s" if c.include_in_highlight else "hc=-"
-        print(f"  [{inhc}] {c.short_name}  ({c.long_name})  [{state}]")
+        print(f"  [{inhc}] {c.short_name}  position={c.position}  ({c.long_name})  [{state}]")
         print(f"        rr={c.replay_seconds}s  {hc_len}  buffer={c.buffer_seconds}s")
         print(f"        {c.rtsp_url_safe}")

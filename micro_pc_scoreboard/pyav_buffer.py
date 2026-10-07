@@ -253,7 +253,7 @@ class CameraBuffer:
             for packet in source.packets():
                 if self._stop.is_set():
                     return got
-                if packet.dts is None or packet.pts is None:
+                if packet.size == 0:                # flush/empty packet, no data
                     continue
                 now = self._now()
                 gap = now - session_prev
@@ -306,7 +306,11 @@ class CameraBuffer:
 
     # -- ingest ------------------------------------------------------------
     def _append_packet(self, packet: av.Packet) -> None:
-        t = float(packet.pts * self._tb)
+        # Index by PC arrival time, not the camera's pts. Some cameras (VIKYLIN)
+        # send pts that repeat, step backward, or jump; trimming and keyframe
+        # selection must not depend on them. Clip timestamps are rebuilt in
+        # _write_clip.
+        t = self._now()
         with self._lock:
             self._packets.append((t, packet))
             while len(self._packets) > 1 and (
@@ -359,21 +363,56 @@ class CameraBuffer:
             raise RuntimeError("grab: no keyframe in buffer.")
 
         clip = snapshot[start_idx:]
-        first = clip[0][1]
-        offset = first.dts if first.dts is not None else first.pts
         out_stream = output_container.add_stream_from_template(template)
-        last_dts: Optional[int] = None
+
+        # Rebuild timestamps instead of trusting the camera's. Use the camera's
+        # own frame-to-frame step when it is sane (keeps smooth timing on good
+        # cameras); otherwise substitute one nominal frame. DTS is strictly
+        # increasing and PTS is never earlier than DTS, which is what the muxer
+        # requires (violations raise ArgumentError 22).
+        rate = template.average_rate or template.guessed_rate or 30
+        try:
+            frame_ticks = max(1, int(round(1.0 / (float(rate) * float(tb)))))
+        except (ZeroDivisionError, TypeError, ValueError):
+            frame_ticks = max(1, int(round(1.0 / (30.0 * float(tb)))))
+        max_step = frame_ticks * 10            # beyond ~10 frames = a jump
+        last_dts = -frame_ticks                # so the first packet lands at 0
+        offset: Optional[int] = None           # maps camera time -> clip time
+        written = 0
+        skipped = 0
         for _t, p in clip:
+            src = p.dts if p.dts is not None else p.pts
+            if src is not None and offset is None:
+                offset = -int(src)
+            cand = int(src) + offset if src is not None else None
+            if cand is not None and last_dts < cand <= last_dts + max_step:
+                dts_out = cand                 # camera time is sane: keep it
+            else:
+                dts_out = last_dts + frame_ticks   # repeat/backward/jump/missing
+                if src is not None and cand > last_dts + max_step:
+                    offset = dts_out - int(src)    # re-anchor after a forward jump
+            last_dts = dts_out
+            cts = 0                            # keep B-frame reorder offset if sane
+            if p.pts is not None and p.dts is not None:
+                c = int(p.pts) - int(p.dts)
+                if 0 <= c <= max_step:
+                    cts = c
             np_ = av.Packet(bytes(p))          # rebuild so the buffer isn't mutated
-            np_.pts = int(p.pts) - int(offset)
-            np_.dts = int(p.dts) - int(offset)
+            np_.dts = dts_out
+            np_.pts = dts_out + cts
             np_.time_base = tb
             np_.is_keyframe = bool(p.is_keyframe)
             np_.stream = out_stream
-            if last_dts is not None and np_.dts <= last_dts:
-                np_.dts = last_dts + 1
-            last_dts = np_.dts
-            output_container.mux(np_)
+            try:
+                output_container.mux(np_)
+                written += 1
+            except av.FFmpegError:
+                skipped += 1                   # one bad packet must not kill the clip
+        if written == 0:
+            raise RuntimeError("grab: no packets could be written.")
+        if skipped:
+            _log.info("%-6s clip: skipped %d of %d packets", self.cam.short_name,
+                      skipped, len(clip))
         return (clip[0][0], clip[-1][0])
 
     def grab(self, out_path: Path,
