@@ -1,29 +1,28 @@
 @echo off
+title PickleballEye Server
 cd /d C:\micro_PC_scoreboard
 
-REM Start PickleballEye server using the virtual environment in separate window
+REM Settings read by app.py
 set PBEYE_PORT=8080
+set "PBEYE_LAN_PREFIX=192.168.8."
 set KITCHEN_MAX_LIFECYCLE_SECONDS=10
 
-start "PickleballEye Server" cmd /k "%CD%\.venv\Scripts\python.exe -m uvicorn app:app --host 0.0.0.0 --port 8080"
-
-REM wait 5 seconds for server to start
-timeout /t 5 /nobreak >nul
-
-echo.
-REM Auto-apply names if ui_payload.json exists (no prompt, no typing)
+REM Player names: if ui_payload.json exists, apply them in the background
+REM 10 seconds after the server starts (needs the server up). Small,
+REM minimized window that closes itself.
+set "PBEYE_NOPAUSE=1"
 if exist "%CD%\ui_payload.json" (
-  echo ui_payload.json found - applying temporary player names...
-  set "PBEYE_NOPAUSE=1"
-  call "%CD%\setNames.bat"
-) else (
-  echo ui_payload.json not found - skipping player name setup.
+  start "Set player names" /min cmd /c "timeout /t 10 /nobreak >nul & call "%CD%\setNames.bat""
 )
 
+REM Run the server in THIS window. If it ever stops or crashes, it restarts
+REM after 5 seconds. Close this window to stop the server for good.
+REM Scoreboard browser does not auto-open. By hand if needed:
+REM Edge -> http://192.168.8.10:8080/court1, F11 for fullscreen.
+:run
+echo %date% %time%  Starting PickleballEye server on port %PBEYE_PORT%...
+"%CD%\.venv\Scripts\python.exe" -m uvicorn app:app --host 0.0.0.0 --port %PBEYE_PORT%
 echo.
-REM Open the court page in Microsoft Edge kiosk fullscreen mode (no address bar / tabs)
-start "" msedge.exe ^
-  --kiosk "http://192.168.8.10:8080/court1" ^
-  --edge-kiosk-type=fullscreen ^
-  --no-first-run ^
-  --disable-features=TranslateUI
+echo %date% %time%  Server stopped. Restarting in 5 seconds (close window to stop)...
+timeout /t 5 /nobreak >nul
+goto run

@@ -199,11 +199,49 @@ _server_display_text: str = ""
 _server_last_change_unix: float = 0.0  # 0 means "never changed since boot"
 
 
+def _local_ipv4_candidates() -> list[str]:
+    """Every IPv4 this host answers on, loopback excluded. Best effort."""
+    found: list[str] = []
+    try:
+        _, _, addrs = socket.gethostbyname_ex(socket.gethostname())
+        found.extend(addrs)
+    except Exception:
+        pass
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            addr = info[4][0]
+            if addr not in found:
+                found.append(addr)
+    except Exception:
+        pass
+    return [a for a in found if a and not a.startswith("127.")]
+
+
 def _detect_local_ipv4() -> str:
     """
-    Best-effort LAN IPv4 detection.
-    Does not require internet; the connect() is just to pick the preferred NIC.
+    The address venue devices should use to reach this server.
+
+    Order:
+      1. PBEYE_ADVERTISE_IP - exact address, wins outright
+      2. PBEYE_LAN_PREFIX   - the local interface on the venue subnet
+      3. route to internet  - prior behavior; correct only when the venue LAN
+                              is also this PC's default route, which at a venue
+                              with no WAN it is not
     """
+    pinned = (os.environ.get("PBEYE_ADVERTISE_IP") or "").strip()
+    if pinned:
+        return pinned
+
+    prefix = (os.environ.get("PBEYE_LAN_PREFIX") or "").strip()
+    if prefix:
+        candidates = _local_ipv4_candidates()
+        for addr in candidates:
+            if addr.startswith(prefix):
+                return addr
+        print(f"[startup] WARNING: no local address matches "
+              f"PBEYE_LAN_PREFIX={prefix!r}; falling back to route detection. "
+              f"Saw: {candidates}")
+
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
         s.connect(("8.8.8.8", 80))

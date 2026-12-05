@@ -104,9 +104,9 @@
       "rtsp_port": 554,
       "rtsp_path": "/stream0",
       "_comment_camera": "NOT SET UP YET. Assumed to match C3OH (VIKYLIN, /stream0). ffprobe on Sep 28 returned 401 Unauthorized: this camera's login does not match cameraAccess.env. Fix the camera password (or the env file), confirm with ffprobe, then set enabled to true.",
-      "enabled": false,
+      "enabled": true,
       "include_in_highlight": true,
-      "highlight_seconds": 120,
+      "highlight_seconds": 90,
       "_comment_oh": "Overhead camera: long 120s highlight clip. Buffer derives to max(30,120)+10 = 130s in memory for this camera alone."
     },
 
@@ -198,7 +198,7 @@
       "_comment_camera": "VIKYLIN 6MP. ffprobe /stream0 on Sep 28: HEVC (H.265) 3072x2048 25 fps, 'ipc', clean timing. Camera clock resets on power loss (use PC Sync or NTP). NOTE: this is the only HEVC camera. iPad playback of HEVC highlight clips is untested; if they fail, switch this camera's Video Compression to H264 in its web page.",
       "enabled": true,
       "include_in_highlight": true,
-      "highlight_seconds": 120,
+      "highlight_seconds": 90,
       "_comment_oh": "Overhead camera: long 120s highlight clip. Buffer derives to max(30,120)+10 = 130s in memory for this camera alone."
     }
   ]

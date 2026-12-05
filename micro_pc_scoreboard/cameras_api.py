@@ -4,7 +4,13 @@
 #
 #   GET /cameras?court=1   ->   {"court": "court1",
 #                                "cameras": [{"short_name": "C1NB",
-#                                             "long_name": "Court 1 - North Baseline"}, ...]}
+#                                             "long_name": "Court 1 - North Baseline",
+#                                             "position": "B1"}, ...]}
+#
+# position is the court-relative spot the camera covers (B1, B2, SA, SA1, SA2,
+# SB, SB1, SB2, OH), read from the short name by camera_config. The iPad uses
+# it to place the camera's button on the court drawing. Old compass names are
+# already translated (C1NB -> B1). Older app builds simply ignore the field.
 #
 # The phone asks "what cameras does this court have?" and gets short + long
 # names grouped together. It applies its own per-feature policy afterwards
@@ -105,7 +111,8 @@ def make_cameras_router(
             # echo the config's own spelling of the court, not the caller's
             "court": cams[0].court,
             "cameras": [
-                {"short_name": c.short_name, "long_name": c.long_name}
+                {"short_name": c.short_name, "long_name": c.long_name,
+                 "position": getattr(c, "position", "")}
                 for c in cams
             ],
         }
