@@ -82,11 +82,6 @@ HIGHLIGHT_MAX_LIFECYCLE_SECONDS_DEFAULT = int(os.environ.get("HIGHLIGHT_MAX_LIFE
 app = FastAPI(title="Pickleball Eye Scoreboard Host")
 app.mount("/static", StaticFiles(directory="static"), name="static")
 
-# Usage log: every replay request, ping-pong upload, Highlight Clip press and
-# highlight download -> logs/usage_log.csv, with tallies at /api/usage.
-import usage_log
-usage_log.install(app)
-
 # --- Blue Iris /replay retired in step 5 -----------------------------------
 # Superseded by the PyAV buffer endpoint below, which now owns GET /replay.
 # bi_replay.py stays on disk as the deferred reliability option, no longer wired.
@@ -97,7 +92,7 @@ usage_log.install(app)
 # --- Camera names (court-scoped), served at /cameras -------------------------
 from camera_config import load_cameras
 from pyav_buffer import CameraBufferManager, configure_transition_log
-from buffer_api import make_buffer_router, sweep_clips
+from buffer_api import make_buffer_router
 from cameras_api import make_cameras_router
 
 _cam_cfg = None          # the loaded CameraSet, or None if the config is bad
@@ -204,11 +199,49 @@ _server_display_text: str = ""
 _server_last_change_unix: float = 0.0  # 0 means "never changed since boot"
 
 
+def _local_ipv4_candidates() -> list[str]:
+    """Every IPv4 this host answers on, loopback excluded. Best effort."""
+    found: list[str] = []
+    try:
+        _, _, addrs = socket.gethostbyname_ex(socket.gethostname())
+        found.extend(addrs)
+    except Exception:
+        pass
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            addr = info[4][0]
+            if addr not in found:
+                found.append(addr)
+    except Exception:
+        pass
+    return [a for a in found if a and not a.startswith("127.")]
+
+
 def _detect_local_ipv4() -> str:
     """
-    Best-effort LAN IPv4 detection.
-    Does not require internet; the connect() is just to pick the preferred NIC.
+    The address venue devices should use to reach this server.
+
+    Order:
+      1. PBEYE_ADVERTISE_IP - exact address, wins outright
+      2. PBEYE_LAN_PREFIX   - the local interface on the venue subnet
+      3. route to internet  - prior behavior; correct only when the venue LAN
+                              is also this PC's default route, which at a venue
+                              with no WAN it is not
     """
+    pinned = (os.environ.get("PBEYE_ADVERTISE_IP") or "").strip()
+    if pinned:
+        return pinned
+
+    prefix = (os.environ.get("PBEYE_LAN_PREFIX") or "").strip()
+    if prefix:
+        candidates = _local_ipv4_candidates()
+        for addr in candidates:
+            if addr.startswith(prefix):
+                return addr
+        print(f"[startup] WARNING: no local address matches "
+              f"PBEYE_LAN_PREFIX={prefix!r}; falling back to route detection. "
+              f"Saw: {candidates}")
+
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
         s.connect(("8.8.8.8", 80))
@@ -2074,20 +2107,7 @@ async def _startup_tasks():
             await asyncio.sleep(60.0)
             
     await _bonjour_register(_server_ip)
-    async def clip_sweep_loop():
-        # Umpire review: every served replay is saved to clips/ for a few
-        # minutes (buffer_api.save_clip). This deletes them when they expire.
-        while True:
-            try:
-                n = await asyncio.to_thread(sweep_clips)
-                if n:
-                    print(f"[clips] swept {n} expired clip(s)")
-            except Exception as e:
-                print(f"[clips] sweep error: {e}")
-            await asyncio.sleep(30.0)
-
     asyncio.create_task(sweep_loop())
-    asyncio.create_task(clip_sweep_loop())
     asyncio.create_task(ip_monitor_loop())
     if buffer_manager is not None:
         buffer_manager.start_all()

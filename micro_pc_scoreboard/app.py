@@ -82,6 +82,11 @@ HIGHLIGHT_MAX_LIFECYCLE_SECONDS_DEFAULT = int(os.environ.get("HIGHLIGHT_MAX_LIFE
 app = FastAPI(title="Pickleball Eye Scoreboard Host")
 app.mount("/static", StaticFiles(directory="static"), name="static")
 
+# Usage log: every replay request, ping-pong upload, Highlight Clip press and
+# highlight download -> logs/usage_log.csv, with tallies at /api/usage.
+import usage_log
+usage_log.install(app)
+
 # --- Blue Iris /replay retired in step 5 -----------------------------------
 # Superseded by the PyAV buffer endpoint below, which now owns GET /replay.
 # bi_replay.py stays on disk as the deferred reliability option, no longer wired.
@@ -92,7 +97,7 @@ app.mount("/static", StaticFiles(directory="static"), name="static")
 # --- Camera names (court-scoped), served at /cameras -------------------------
 from camera_config import load_cameras
 from pyav_buffer import CameraBufferManager, configure_transition_log
-from buffer_api import make_buffer_router
+from buffer_api import make_buffer_router, sweep_clips
 from cameras_api import make_cameras_router
 
 _cam_cfg = None          # the loaded CameraSet, or None if the config is bad
@@ -2107,7 +2112,20 @@ async def _startup_tasks():
             await asyncio.sleep(60.0)
             
     await _bonjour_register(_server_ip)
+    async def clip_sweep_loop():
+        # Umpire review: every served replay is saved to clips/ for a few
+        # minutes (buffer_api.save_clip). This deletes them when they expire.
+        while True:
+            try:
+                n = await asyncio.to_thread(sweep_clips)
+                if n:
+                    print(f"[clips] swept {n} expired clip(s)")
+            except Exception as e:
+                print(f"[clips] sweep error: {e}")
+            await asyncio.sleep(30.0)
+
     asyncio.create_task(sweep_loop())
+    asyncio.create_task(clip_sweep_loop())
     asyncio.create_task(ip_monitor_loop())
     if buffer_manager is not None:
         buffer_manager.start_all()
