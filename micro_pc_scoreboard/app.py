@@ -97,18 +97,37 @@ usage_log.install(app)
 # --- Camera names (court-scoped), served at /cameras -------------------------
 from camera_config import load_cameras
 from pyav_buffer import CameraBufferManager, configure_transition_log
-from buffer_api import make_buffer_router, sweep_clips
+from buffer_api import make_buffer_router, sweep_clips, CLIP_DIR
 from cameras_api import make_cameras_router
 
 _cam_cfg = None          # the loaded CameraSet, or None if the config is bad
 _cam_cfg_error = None    # why it is bad, for the /cameras 503 message
 buffer_manager = None
 
+# Mock cameras (development and customer demos): PBE_MOCK_CAMERAS=1 in .env is
+# the one switch. When on, the camera list comes from camerasConfig.mock.json,
+# no camera login is needed, and replays come from video files in mock_clips
+# (see mock_buffer.py). When off (0, blank or missing), everything is exactly as
+# before: camerasConfig.json and cameraAccess.env. Off by default, so the venue
+# PC never uses it by accident.
+MOCK_CAMERAS = os.environ.get("PBE_MOCK_CAMERAS", "0").strip() == "1"
+
 try:
+    if MOCK_CAMERAS:
+        import camera_config as _camera_config
+        from mock_buffer import MOCK_CONFIG_PATH
+        _camera_config.CONFIG_PATH = MOCK_CONFIG_PATH      # mock camera list
+        os.environ.setdefault("CAMERA_USER", "mock")      # no camera is contacted,
+        os.environ.setdefault("CAMERA_PASS", "mock")      # so no real login needed
     _cam_cfg = load_cameras()
     os.makedirs("logs", exist_ok=True)
     configure_transition_log("logs/pbeye_state.log")   # .bat sets cwd -> pinned path on PC
-    buffer_manager = CameraBufferManager(_cam_cfg)
+    if MOCK_CAMERAS:
+        from mock_buffer import MockCameraBufferManager
+        buffer_manager = MockCameraBufferManager(_cam_cfg)
+        print("[startup] MOCK CAMERAS ON: replays come from mock_clips, not cameras")
+    else:
+        buffer_manager = CameraBufferManager(_cam_cfg)
     app.include_router(make_buffer_router(buffer_manager.get))  # PBE_API_TOKEN from .env
     print(f"[startup] replay buffer wired: {[b.cam.short_name for b in buffer_manager.buffers]}")
 except Exception as e:
@@ -166,6 +185,30 @@ if _cam_cfg is not None:
     print(f"[startup] camera names wired: {[c.short_name for c in _cam_cfg.cameras]}")
 else:
     print("[startup] camera names wired, but config is unloadable -> /cameras returns 503")
+
+# --- Referee review requests (review_api.py), served at /api/review/... ------
+# A replay station asks for a ruling on a saved clip (by clip ID); referee
+# iPads claim and rule. Requests live in memory. Clips under review are pinned
+# so the saved-clip cleanup never deletes them (see _sweep_saved_clips).
+from review_api import ReviewStore, make_review_router
+
+review_store = ReviewStore()
+
+
+def _clip_exists(clip_id: str) -> bool:
+    """True if the saved clip is on disk in buffer_api's clip folder."""
+    return (bool(re.fullmatch(r"[A-Za-z0-9_-]{1,80}", clip_id or ""))
+            and (CLIP_DIR / f"{clip_id}.mov").is_file())
+
+
+def _sweep_saved_clips() -> int:
+    """Saved-clip cleanup: keep the newest PBE_CLIP_KEEP (default 200), and
+    never delete a clip that has an open referee request."""
+    return sweep_clips(keep=review_store.pinned_clip_ids())
+
+
+app.include_router(make_review_router(review_store, _clip_exists))   # PBE_API_TOKEN from .env
+print("[startup] referee review wired: /api/review/requests")
 # ---------------------------------------------------------------------------
 
 class ScoreUpdate(BaseModel):
@@ -2113,11 +2156,12 @@ async def _startup_tasks():
             
     await _bonjour_register(_server_ip)
     async def clip_sweep_loop():
-        # Umpire review: every served replay is saved to clips/ for a few
-        # minutes (buffer_api.save_clip). This deletes them when they expire.
+        # Every served replay is saved to clips/ (buffer_api.save_clip). This
+        # keeps the newest PBE_CLIP_KEEP (default 200) and deletes older ones,
+        # except clips with an open referee request.
         while True:
             try:
-                n = await asyncio.to_thread(sweep_clips)
+                n = await asyncio.to_thread(_sweep_saved_clips)
                 if n:
                     print(f"[clips] swept {n} expired clip(s)")
             except Exception as e:
@@ -2131,6 +2175,8 @@ async def _startup_tasks():
         buffer_manager.start_all()
         print(f"[startup] replay buffers started: {[b.cam.short_name for b in buffer_manager.buffers]}")
     print("==============================================")
+    if MOCK_CAMERAS:
+        print("MOCK CAMERAS ON (PBE_MOCK_CAMERAS=1): replays come from mock_clips, not cameras")
     if _api_token_problem:
         print("!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!")
         print("PHONES WILL NOT BE ABLE TO CONNECT")

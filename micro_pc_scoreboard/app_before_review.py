@@ -82,6 +82,11 @@ HIGHLIGHT_MAX_LIFECYCLE_SECONDS_DEFAULT = int(os.environ.get("HIGHLIGHT_MAX_LIFE
 app = FastAPI(title="Pickleball Eye Scoreboard Host")
 app.mount("/static", StaticFiles(directory="static"), name="static")
 
+# Usage log: every replay request, ping-pong upload, Highlight Clip press and
+# highlight download -> logs/usage_log.csv, with tallies at /api/usage.
+import usage_log
+usage_log.install(app)
+
 # --- Blue Iris /replay retired in step 5 -----------------------------------
 # Superseded by the PyAV buffer endpoint below, which now owns GET /replay.
 # bi_replay.py stays on disk as the deferred reliability option, no longer wired.
@@ -92,18 +97,37 @@ app.mount("/static", StaticFiles(directory="static"), name="static")
 # --- Camera names (court-scoped), served at /cameras -------------------------
 from camera_config import load_cameras
 from pyav_buffer import CameraBufferManager, configure_transition_log
-from buffer_api import make_buffer_router
+from buffer_api import make_buffer_router, sweep_clips
 from cameras_api import make_cameras_router
 
 _cam_cfg = None          # the loaded CameraSet, or None if the config is bad
 _cam_cfg_error = None    # why it is bad, for the /cameras 503 message
 buffer_manager = None
 
+# Mock cameras (development and customer demos): PBE_MOCK_CAMERAS=1 in .env is
+# the one switch. When on, the camera list comes from camerasConfig.mock.json,
+# no camera login is needed, and replays come from video files in mock_clips
+# (see mock_buffer.py). When off (0, blank or missing), everything is exactly as
+# before: camerasConfig.json and cameraAccess.env. Off by default, so the venue
+# PC never uses it by accident.
+MOCK_CAMERAS = os.environ.get("PBE_MOCK_CAMERAS", "0").strip() == "1"
+
 try:
+    if MOCK_CAMERAS:
+        import camera_config as _camera_config
+        from mock_buffer import MOCK_CONFIG_PATH
+        _camera_config.CONFIG_PATH = MOCK_CONFIG_PATH      # mock camera list
+        os.environ.setdefault("CAMERA_USER", "mock")      # no camera is contacted,
+        os.environ.setdefault("CAMERA_PASS", "mock")      # so no real login needed
     _cam_cfg = load_cameras()
     os.makedirs("logs", exist_ok=True)
     configure_transition_log("logs/pbeye_state.log")   # .bat sets cwd -> pinned path on PC
-    buffer_manager = CameraBufferManager(_cam_cfg)
+    if MOCK_CAMERAS:
+        from mock_buffer import MockCameraBufferManager
+        buffer_manager = MockCameraBufferManager(_cam_cfg)
+        print("[startup] MOCK CAMERAS ON: replays come from mock_clips, not cameras")
+    else:
+        buffer_manager = CameraBufferManager(_cam_cfg)
     app.include_router(make_buffer_router(buffer_manager.get))  # PBE_API_TOKEN from .env
     print(f"[startup] replay buffer wired: {[b.cam.short_name for b in buffer_manager.buffers]}")
 except Exception as e:
@@ -2107,12 +2131,27 @@ async def _startup_tasks():
             await asyncio.sleep(60.0)
             
     await _bonjour_register(_server_ip)
+    async def clip_sweep_loop():
+        # Umpire review: every served replay is saved to clips/ for a few
+        # minutes (buffer_api.save_clip). This deletes them when they expire.
+        while True:
+            try:
+                n = await asyncio.to_thread(sweep_clips)
+                if n:
+                    print(f"[clips] swept {n} expired clip(s)")
+            except Exception as e:
+                print(f"[clips] sweep error: {e}")
+            await asyncio.sleep(30.0)
+
     asyncio.create_task(sweep_loop())
+    asyncio.create_task(clip_sweep_loop())
     asyncio.create_task(ip_monitor_loop())
     if buffer_manager is not None:
         buffer_manager.start_all()
         print(f"[startup] replay buffers started: {[b.cam.short_name for b in buffer_manager.buffers]}")
     print("==============================================")
+    if MOCK_CAMERAS:
+        print("MOCK CAMERAS ON (PBE_MOCK_CAMERAS=1): replays come from mock_clips, not cameras")
     if _api_token_problem:
         print("!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!")
         print("PHONES WILL NOT BE ABLE TO CONNECT")

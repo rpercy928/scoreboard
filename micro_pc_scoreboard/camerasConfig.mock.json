@@ -1,0 +1,26 @@
+{
+  "_comment": "MOCK camera config for development and customer demos on the MacBook. Used only when .env has PBE_MOCK_CAMERAS=1 (the one switch; no other setting needed). No camera is contacted: replays come from video files in the mock_clips folder (see mock_buffer.py). The IPs are dummy documentation addresses (192.0.2.x) that never reach a real device. Do NOT copy this file to a venue PC.",
+
+  "_comment_courts": "Two demo courts showing both install types. Court 1 has 7 cameras: each sideline is covered by two cameras, one per half (SA1/SA2, SB1/SB2). Court 2 has 5 cameras: each sideline is covered by one camera for its whole length (SA, SB).",
+
+  "_comment_clips": "Clip per camera: mock_clips/<short_name>.mov if present (e.g. mock_clips/C1SA1.mov), otherwise one of the other .mov files in mock_clips, always the same one for a given camera. Use clips of about 30 seconds.",
+
+  "replay_seconds": 30,
+  "buffer_headroom_seconds": 10,
+
+  "cameras": [
+    { "short_name": "C1B1",  "long_name": "Court1 Baseline, End 1",        "court": "court1", "ip": "192.0.2.11", "enabled": true, "include_in_highlight": false },
+    { "short_name": "C1SA1", "long_name": "Court1 Side A, End 1 half",     "court": "court1", "ip": "192.0.2.12", "enabled": true, "include_in_highlight": false },
+    { "short_name": "C1SA2", "long_name": "Court1 Side A, End 2 half",     "court": "court1", "ip": "192.0.2.13", "enabled": true, "include_in_highlight": false },
+    { "short_name": "C1B2",  "long_name": "Court1 Baseline, End 2",        "court": "court1", "ip": "192.0.2.14", "enabled": true, "include_in_highlight": false },
+    { "short_name": "C1SB2", "long_name": "Court1 Side B, End 2 half",     "court": "court1", "ip": "192.0.2.15", "enabled": true, "include_in_highlight": false },
+    { "short_name": "C1SB1", "long_name": "Court1 Side B, End 1 half",     "court": "court1", "ip": "192.0.2.16", "enabled": true, "include_in_highlight": false },
+    { "short_name": "C1OH",  "long_name": "Court1 Overhead",               "court": "court1", "ip": "192.0.2.17", "enabled": true, "include_in_highlight": true, "highlight_seconds": 90 },
+
+    { "short_name": "C2B1",  "long_name": "Court2 Baseline, End 1",        "court": "court2", "ip": "192.0.2.21", "enabled": true, "include_in_highlight": false },
+    { "short_name": "C2SA",  "long_name": "Court2 Side A, full sideline",  "court": "court2", "ip": "192.0.2.22", "enabled": true, "include_in_highlight": false },
+    { "short_name": "C2B2",  "long_name": "Court2 Baseline, End 2",        "court": "court2", "ip": "192.0.2.23", "enabled": true, "include_in_highlight": false },
+    { "short_name": "C2SB",  "long_name": "Court2 Side B, full sideline",  "court": "court2", "ip": "192.0.2.24", "enabled": true, "include_in_highlight": false },
+    { "short_name": "C2OH",  "long_name": "Court2 Overhead",               "court": "court2", "ip": "192.0.2.25", "enabled": true, "include_in_highlight": true, "highlight_seconds": 90 }
+  ]
+}
